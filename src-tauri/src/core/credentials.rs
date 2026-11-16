@@ -4,9 +4,11 @@
 //! (`~/.claude/.credentials.json`); macOS keeps it in the login Keychain as a
 //! generic password (service `"Claude Code-credentials"`, account `$USER`) — and
 //! deletes the plaintext file, so on macOS the Keychain is the source of truth
-//! (G3). Both stores hold two top-level objects: `claudeAiOauth` (the swappable
-//! subscription secret) and `mcpOAuth` (per-MCP-server tokens). A write REPLACES
-//! only `claudeAiOauth` and PRESERVES `mcpOAuth` + every other key (G4).
+//! (G3). Both stores hold `claudeAiOauth` (the subscription secret), `mcpOAuth`
+//! (per-MCP-server tokens) and, depending on what the user has signed in to, the
+//! keys in [`ACCOUNT_BOUND_KEYS`] that belong to the signed-in account. A write
+//! replaces `claudeAiOauth` and the account-bound keys, and PRESERVES `mcpOAuth`
+//! + every other key (G4).
 //!
 //! Tokens never leave this layer: callers see the opaque blob (used internally by
 //! the switch flow) plus a non-secret `CredentialDescriptor` (plan tier + expiry)
@@ -65,12 +67,78 @@ pub fn descriptor_of(claude_ai_oauth: &Value) -> CredentialDescriptor {
     }
 }
 
+/// The credential-store keys Claude Code deletes together with `claudeAiOauth`
+/// when it signs out (2.1.325, `performLogout`). They belong to the signed-in
+/// account — `designOauth` is the `/design-login` token, `cloudSessionsOauth`
+/// the cloud-sessions token — so a switch carries them with the account instead
+/// of leaving the previous account's behind. `claudeAiOauth` is handled on its
+/// own and is not in this list.
+pub const ACCOUNT_BOUND_KEYS: [&str; 7] = [
+    "designOauth",
+    "cloudSessionsOauth",
+    "cloudSessionsSignInEnded",
+    "organizationUuid",
+    "trustedDeviceToken",
+    "trustedDeviceEnrolledAfterRefusalAtMs",
+    "enterpriseGateway",
+];
+
+/// The account-bound keys present in a store blob. A `null` value counts as
+/// absent.
+pub fn account_bound_of(blob: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(obj) = blob.as_object() {
+        for key in ACCOUNT_BOUND_KEYS {
+            if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+                out.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Make `root` hold `claude_ai_oauth` and exactly the account-bound keys given
+/// in `account_bound`: a listed key is written when given (in place when it is
+/// already there) and removed when not. Keys in `account_bound` that are not in
+/// [`ACCOUNT_BOUND_KEYS`] are ignored, and every other key in `root` keeps its
+/// value and position. Both store backends write through this one function.
+pub(crate) fn apply_account(
+    root: &mut Value,
+    claude_ai_oauth: &Value,
+    account_bound: &Map<String, Value>,
+) {
+    if !root.is_object() {
+        *root = Value::Object(Map::new());
+    }
+    let Some(obj) = root.as_object_mut() else {
+        return;
+    };
+    obj.insert("claudeAiOauth".to_string(), claude_ai_oauth.clone());
+    for key in ACCOUNT_BOUND_KEYS {
+        match account_bound.get(key).filter(|v| !v.is_null()) {
+            Some(v) => {
+                obj.insert(key.to_string(), v.clone());
+            }
+            None => {
+                // `remove` under preserve_order is a swap_remove: it would move
+                // the last key (often `mcpOAuth`) into this slot.
+                obj.shift_remove(key);
+            }
+        }
+    }
+}
+
 /// Abstraction over the OS-specific credential store. `read_blob` returns the
-/// whole store (or `None` when absent); `write_blob` REPLACES only `claudeAiOauth`
-/// and PRESERVES `mcpOAuth` + every other key.
+/// whole store (or `None` when absent); `write_blob` writes `claudeAiOauth` and
+/// the account-bound keys through [`apply_account`] and PRESERVES `mcpOAuth` +
+/// every other key.
 pub trait CredentialBackend {
     fn read_blob(&self) -> Result<Option<Value>, CoreError>;
-    fn write_blob(&self, claude_ai_oauth: &Value) -> Result<(), CoreError>;
+    fn write_blob(
+        &self,
+        claude_ai_oauth: &Value,
+        account_bound: &Map<String, Value>,
+    ) -> Result<(), CoreError>;
 }
 
 /// Linux/Windows: the credential is a `0600` JSON file.
@@ -92,17 +160,17 @@ impl CredentialBackend for FileBackend {
         Ok(Some(atomic_fs::read_json_value(&self.path)?))
     }
 
-    fn write_blob(&self, claude_ai_oauth: &Value) -> Result<(), CoreError> {
-        // Replace ONLY claudeAiOauth via write_json_preserving: mcpOAuth and every
-        // other top-level key keep their value + position; atomic 0600 (G2, G4).
-        let value = claude_ai_oauth.clone();
+    fn write_blob(
+        &self,
+        claude_ai_oauth: &Value,
+        account_bound: &Map<String, Value>,
+    ) -> Result<(), CoreError> {
+        // Via write_json_preserving: mcpOAuth and every other top-level key keep
+        // their value + position; atomic 0600 (G2, G4).
+        let oauth = claude_ai_oauth.clone();
+        let bound = account_bound.clone();
         atomic_fs::write_json_preserving(&self.path, Some(0o600), move |root| {
-            if !root.is_object() {
-                *root = Value::Object(Map::new());
-            }
-            if let Some(obj) = root.as_object_mut() {
-                obj.insert("claudeAiOauth".to_string(), value);
-            }
+            apply_account(root, &oauth, &bound)
         })
     }
 }
@@ -139,15 +207,15 @@ impl CredentialBackend for KeychainBackend {
         }
     }
 
-    fn write_blob(&self, claude_ai_oauth: &Value) -> Result<(), CoreError> {
-        // Read-merge-write: replace only claudeAiOauth, keep mcpOAuth + others (G4).
+    fn write_blob(
+        &self,
+        claude_ai_oauth: &Value,
+        account_bound: &Map<String, Value>,
+    ) -> Result<(), CoreError> {
+        // Read-merge-write with the same key rules as the file store; mcpOAuth
+        // and every other key are kept (G4).
         let mut root = self.read_blob()?.unwrap_or_else(|| Value::Object(Map::new()));
-        if !root.is_object() {
-            root = Value::Object(Map::new());
-        }
-        if let Some(obj) = root.as_object_mut() {
-            obj.insert("claudeAiOauth".to_string(), claude_ai_oauth.clone());
-        }
+        apply_account(&mut root, claude_ai_oauth, account_bound);
         let serialized = serde_json::to_string(&root).map_err(CoreError::from)?;
         self.entry()?
             .set_password(&serialized)
@@ -190,11 +258,6 @@ pub fn read_active_from(backend: &dyn CredentialBackend) -> Result<ActiveCredent
     Ok(ActiveCredential { blob, descriptor })
 }
 
-/// Replace the active `claudeAiOauth`, preserving `mcpOAuth` + other keys (G4).
-pub fn write_active(claude_ai_oauth: &Value) -> Result<(), CoreError> {
-    active_backend().write_blob(claude_ai_oauth)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,7 +282,10 @@ mod tests {
 
         let backend = FileBackend::new(&path);
         backend
-            .write_blob(&json!({ "accessToken": "NEW-TOKEN", "rateLimitTier": "default_claude_max_20x" }))
+            .write_blob(
+                &json!({ "accessToken": "NEW-TOKEN", "rateLimitTier": "default_claude_max_20x" }),
+                &Map::new(),
+            )
             .unwrap();
 
         let after = atomic_fs::read_json_value(&path).unwrap();
@@ -244,6 +310,77 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn write_blob_carries_the_account_bound_keys_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".credentials.json");
+        seed(
+            &path,
+            &json!({
+                "claudeAiOauth": { "accessToken": "OLD-TOKEN" },
+                "designOauth": { "refreshToken": "design-OLD" },
+                "trustedDeviceToken": "device-OLD",
+                "mcpOAuth": { "plugin:demo|h": { "accessToken": "MCP-TOKEN" } }
+            }),
+        );
+
+        let mut bound = Map::new();
+        bound.insert("designOauth".into(), json!({ "refreshToken": "design-NEW" }));
+        FileBackend::new(&path)
+            .write_blob(&json!({ "accessToken": "NEW-TOKEN" }), &bound)
+            .unwrap();
+
+        let after = atomic_fs::read_json_value(&path).unwrap();
+        assert_eq!(after["claudeAiOauth"]["accessToken"], json!("NEW-TOKEN"));
+        assert_eq!(after["designOauth"], json!({ "refreshToken": "design-NEW" }));
+        assert!(after.get("trustedDeviceToken").is_none(), "the target has none");
+        assert_eq!(after["mcpOAuth"]["plugin:demo|h"]["accessToken"], json!("MCP-TOKEN"));
+    }
+
+    #[test]
+    fn apply_account_writes_listed_keys_and_removes_the_rest() {
+        let mut root = json!({
+            "claudeAiOauth": { "accessToken": "OLD" },
+            "designOauth": { "refreshToken": "design-OLD" },
+            "mcpOAuth": { "srv": { "accessToken": "MCP" } },
+            "enterpriseGateway": { "token": "GW-OLD" },
+            "extra": 1
+        });
+        let mut bound = Map::new();
+        bound.insert("designOauth".into(), json!({ "refreshToken": "design-NEW" }));
+        bound.insert("cloudSessionsOauth".into(), json!({ "organizationUuid": "org-1" }));
+        bound.insert("notAccountBound".into(), json!("ignored"));
+
+        apply_account(&mut root, &json!({ "accessToken": "NEW" }), &bound);
+
+        let obj = root.as_object().unwrap();
+        assert_eq!(obj["claudeAiOauth"], json!({ "accessToken": "NEW" }));
+        assert_eq!(obj["designOauth"], json!({ "refreshToken": "design-NEW" }));
+        assert_eq!(obj["cloudSessionsOauth"], json!({ "organizationUuid": "org-1" }));
+        assert!(obj.get("enterpriseGateway").is_none(), "a key the account lacks is removed");
+        assert!(obj.get("notAccountBound").is_none(), "keys outside the list are never written");
+        assert_eq!(obj["mcpOAuth"], json!({ "srv": { "accessToken": "MCP" } }));
+        // Replaced keys stay in place, a removal does not move the last key into
+        // the gap, and a new key goes to the end.
+        let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec!["claudeAiOauth", "designOauth", "mcpOAuth", "extra", "cloudSessionsOauth"]
+        );
+    }
+
+    #[test]
+    fn account_bound_of_takes_only_listed_non_null_keys() {
+        let blob = json!({
+            "claudeAiOauth": { "accessToken": "A" },
+            "designOauth": { "refreshToken": "d" },
+            "organizationUuid": null,
+            "mcpOAuth": {}
+        });
+        let bound = account_bound_of(&blob);
+        assert_eq!(bound.keys().map(String::as_str).collect::<Vec<_>>(), vec!["designOauth"]);
     }
 
     #[test]

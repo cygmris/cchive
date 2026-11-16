@@ -105,8 +105,12 @@ A switch is performed entirely by `core/switch` (the in‑app switcher and the t
 both call it — no duplicated logic):
 
 1. **Snapshot** the current Claude files (rotating backup) first.
-2. Swap the `claudeAiOauth` block in `~/.claude/.credentials.json` — **preserving
-   `mcpOAuth`** and every other key.
+2. Swap the `claudeAiOauth` block in `~/.claude/.credentials.json` together with
+   the **account-bound keys** — the ones Claude Code deletes with it when it signs
+   out (`designOauth` from `/design-login`, `cloudSessionsOauth`, and five more;
+   the list is `credentials::ACCOUNT_BOUND_KEYS`). The target's own keys are
+   written and the ones it lacks are removed — **preserving `mcpOAuth`** and every
+   other key.
 3. Swap `oauthAccount` / `userID` in `~/.claude.json`.
 4. (Provider switch instead: shallow‑merge the provider's `env` into
    `~/.claude/settings.json`.)
@@ -125,11 +129,13 @@ first‑party MCP handshake, long before anything says "sign in again".
 
 So a switch (`core/switch`, `core/oauth`, `core/claude_locks`, `core/sessions`):
 
-1. runs inside **Claude Code's own advisory locks** — `.oauth_refresh.lock` then
-   the legacy `~/.claude.lock` (directory locks; `mkdir` is the mutex; 60s stale,
-   touched every 5s). Its refresh reads, refreshes and saves inside that lock, so
+1. runs inside **Claude Code's own advisory locks** — `.design_oauth_refresh.lock`
+   and `.cloud_sessions_oauth_refresh.lock`, then `.oauth_refresh.lock` and the
+   legacy `~/.claude.lock` (directory locks; `mkdir` is the mutex; 60s stale,
+   touched every 5s). Each refresh reads, refreshes and saves inside its lock, so
    an unlocked swap landing in the window is overwritten by the refreshed *old*
-   account's token. Contended → `LOCK_BUSY`, a zero‑change outcome;
+   account's token — and a design refresh that finds its token replaced revokes
+   the new one. Contended → `LOCK_BUSY`, a zero‑change outcome;
 2. **captures the live credential under the lock**, so the vault gets the
    generation on disk right now;
 3. **freshens the target before activating it**: near expiry (5‑minute buffer) →

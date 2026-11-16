@@ -2,8 +2,9 @@
 //!
 //! Subscription switch (`switch_account`): detect any env override, then CAPTURE
 //! the live account into the vault and back up both files BEFORE any overwrite
-//! (G1, G8), atomically write the target's `claudeAiOauth` (preserving `mcpOAuth`,
-//! G4) and identity cache, and on ANY failure restore both backups —
+//! (G1, G8), atomically write the target's `claudeAiOauth` and account-bound keys
+//! (`credentials::ACCOUNT_BOUND_KEYS`, e.g. its `/design-login` token; preserving
+//! `mcpOAuth`, G4) and identity cache, and on ANY failure restore both backups —
 //! `CoreError::SwitchFailedRolledBack`. A target missing from the vault is a
 //! zero-change `CoreError::AccountNotFound` (the existence check precedes every
 //! mutation). The returned `SwitchResult` carries non-secret identity + a per-OS
@@ -17,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::atomic_fs::{self, BackupHandle};
 use super::credentials::{self, CredentialBackend};
@@ -29,8 +30,9 @@ use crate::model::{
 };
 
 /// The bundle persisted per saved account in the OS keyring vault: the secret
-/// `claudeAiOauth` blob plus the non-secret profile needed to restore a clean HUD
-/// on switch-in. Serialized as the vault entry's opaque string.
+/// `claudeAiOauth` blob and account-bound keys, plus the non-secret profile
+/// needed to restore a clean HUD on switch-in. Serialized as the vault entry's
+/// opaque string.
 #[derive(Serialize, Deserialize)]
 struct VaultBlob {
     #[serde(rename = "claudeAiOauth")]
@@ -39,13 +41,20 @@ struct VaultBlob {
     oauth_account: Option<Value>,
     #[serde(rename = "userID", default, skip_serializing_if = "Option::is_none")]
     user_id: Option<String>,
+    /// This account's keys from `credentials::ACCOUNT_BOUND_KEYS`. `None`: the
+    /// entry predates tracking them, so nothing is known (switching in treats it
+    /// as none). `Some`: recorded, possibly empty.
+    #[serde(rename = "accountBound", default, skip_serializing_if = "Option::is_none")]
+    account_bound: Option<Map<String, Value>>,
 }
 
-/// On-disk locations a subscription switch touches, including the two advisory
-/// locks Claude Code itself takes around a credential write.
+/// On-disk locations a subscription switch touches, including the advisory
+/// locks Claude Code itself takes around writing those tokens.
 struct SwitchPaths {
     credentials: PathBuf,
     dot_claude_json: PathBuf,
+    lock_design: PathBuf,
+    lock_cloud_sessions: PathBuf,
     lock_primary: PathBuf,
     lock_legacy: PathBuf,
     /// How long to wait for a contended lock. Production waits the full
@@ -59,6 +68,8 @@ impl SwitchPaths {
         Self {
             credentials: paths::credentials_path(),
             dot_claude_json: paths::dot_claude_json(),
+            lock_design: claude_locks::design_refresh_lock_path(),
+            lock_cloud_sessions: claude_locks::cloud_sessions_refresh_lock_path(),
             lock_primary: claude_locks::oauth_refresh_lock_path(),
             lock_legacy: claude_locks::legacy_lock_path(),
             lock_timeout_ms: claude_locks::ACQUIRE_TIMEOUT_MS,
@@ -71,6 +82,8 @@ impl SwitchPaths {
     fn for_test(credentials: PathBuf, dot_claude_json: PathBuf) -> Self {
         let dir = credentials.parent().map(Path::to_path_buf).unwrap_or_default();
         Self {
+            lock_design: dir.join(".design_oauth_refresh.lock"),
+            lock_cloud_sessions: dir.join(".cloud_sessions_oauth_refresh.lock"),
             lock_primary: dir.join(".oauth_refresh.lock"),
             lock_legacy: dir.join(".claude.lock"),
             credentials,
@@ -183,10 +196,24 @@ fn capture_current(backend: &dyn CredentialBackend, dot_path: &Path) -> Result<A
         active.descriptor.rate_limit_tier.as_deref(),
     );
 
+    // Which of the live account-bound keys are this account's. An entry from
+    // before they were tracked cannot say: an older cchive left the previous
+    // account's keys in place on every switch, so keys found next to such an
+    // entry may belong to the other account and are not recorded for this one.
+    // An account with no entry was never switched in by cchive, so it signed in
+    // through Claude Code, which removes the previous account's keys first.
+    let live_bound = credentials::account_bound_of(&active.blob);
+    let account_bound = match bound_record(&id)? {
+        BoundRecord::NoEntry | BoundRecord::Recorded => Some(live_bound),
+        BoundRecord::NotRecorded if live_bound.is_empty() => Some(Map::new()),
+        BoundRecord::NotRecorded => None,
+    };
+
     let blob = VaultBlob {
         claude_ai_oauth,
         oauth_account: profile.oauth_account.clone(),
         user_id: profile.user_id.clone(),
+        account_bound,
     };
     keyring_store::vault_put(&id, &serde_json::to_string(&blob)?)?;
 
@@ -199,6 +226,27 @@ fn capture_current(backend: &dyn CredentialBackend, dot_path: &Path) -> Result<A
     })
 }
 
+/// What the vault already says about an account's account-bound keys.
+enum BoundRecord {
+    /// No entry: cchive has never captured this account.
+    NoEntry,
+    /// An entry that predates tracking them, or one that no longer parses.
+    NotRecorded,
+    /// The entry records them (possibly none).
+    Recorded,
+}
+
+fn bound_record(id: &str) -> Result<BoundRecord, CoreError> {
+    if !keyring_store::vault_has(id)? {
+        return Ok(BoundRecord::NoEntry);
+    }
+    let recorded = keyring_store::vault_get(id)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<VaultBlob>(&raw).ok())
+        .is_some_and(|blob| blob.account_bound.is_some());
+    Ok(if recorded { BoundRecord::Recorded } else { BoundRecord::NotRecorded })
+}
+
 fn switch_account_inner(
     target_id: &str,
     p: &SwitchPaths,
@@ -206,15 +254,14 @@ fn switch_account_inner(
     endpoint: &dyn TokenEndpoint,
     fail_inject: bool,
 ) -> Result<SwitchResult, CoreError> {
-    // Everything below runs under Claude Code's own credential locks. Its
-    // refresh reads, refreshes over the network and saves inside that lock, so
-    // an unlocked swap landing in that window is overwritten by the refreshed
-    // OLD account's token — and the capture we just took would keep a
-    // pre-rotation refresh token. `LockBusy` is a zero-change outcome: nothing
-    // below has run.
+    // Everything below runs under Claude Code's own locks: the design and
+    // cloud-sessions refresh locks, then the credential locks. Its refresh
+    // reads, refreshes over the network and saves inside the lock, so an
+    // unlocked swap landing in that window is overwritten by the refreshed OLD
+    // account's token — and the capture we just took would keep a pre-rotation
+    // refresh token. `LockBusy` is a zero-change outcome: nothing below has run.
     claude_locks::with_locks_at(
-        &p.lock_primary,
-        &p.lock_legacy,
+        &[&p.lock_design, &p.lock_cloud_sessions, &p.lock_primary, &p.lock_legacy],
         p.lock_timeout_ms,
         || switch_locked(target_id, p, backend, endpoint, fail_inject),
     )
@@ -241,15 +288,7 @@ fn switch_locked(
     //    disk right now — not one an earlier read remembered.
     let active = capture_current(backend, &p.dot_claude_json)?;
 
-    // 2. Back up both files so any failure past here is fully reversible (G1).
-    //    Transactional copies in a private temp dir, not the rotating store:
-    //    a kept credential backup holds a refresh token that has since been
-    //    rotated away, so restoring one signs the user out instead of undoing
-    //    anything. Both copies are discarded when this function returns.
-    let backup_cred = atomic_fs::backup_transactional(&p.credentials)?;
-    let backup_dot = atomic_fs::backup_transactional(&p.dot_claude_json)?;
-
-    // 3. Load the target bundle from the vault.
+    // 2. Load the target bundle from the vault.
     let mut target = load_target(target_id)?;
 
     // Structure before freshness: a blob missing its access token would
@@ -262,20 +301,49 @@ fn switch_locked(
         )));
     }
 
-    // 3b. Freshen before activating. A stored snapshot ages on its own: Claude
-    //     Code rotates the refresh token on every refresh and the grant is
-    //     single-use, so activating a stale snapshot hands it a dead credential
-    //     — which shows up as a 403 on the first first-party handshake, long
-    //     before anything says "log in again".
+    // 3. Freshen before activating. A stored snapshot ages on its own: Claude
+    //    Code rotates the refresh token on every refresh and the grant is
+    //    single-use, so activating a stale snapshot hands it a dead credential
+    //    — which shows up as a 403 on the first first-party handshake, long
+    //    before anything says "log in again".
     let freshen = freshen_target(&mut target, target_id, &active, endpoint)?;
 
-    // 4. Write the target credential (replace claudeAiOauth, preserve mcpOAuth, G4).
-    if let Err(e) = backend.write_blob(&target.claude_ai_oauth) {
+    // 4. From here on, account-bound keys that appear while the target is
+    //    active are the target's: record that before any file changes, so a
+    //    vault failure is still a clean refusal. Losing a race to a newer
+    //    generation leaves the entry unrecorded, which only costs a sign-in.
+    if target.account_bound.is_none() {
+        target.account_bound = Some(Map::new());
+        let fingerprint = oauth::fingerprint(&target.claude_ai_oauth);
+        vault_put_cas(target_id, &fingerprint, &target)?;
+    }
+    let target_bound = target.account_bound.clone().unwrap_or_default();
+
+    // 5. Back up both files so any failure past here is fully reversible (G1).
+    //    Taken only now, after every step that can refuse the switch, so a
+    //    refusal leaves no copy behind. Transactional copies in a private temp
+    //    dir, not the rotating store: a kept credential backup holds a refresh
+    //    token that has since been rotated away, so restoring one signs the
+    //    user out instead of undoing anything. Both copies are discarded when
+    //    this function returns.
+    let backup_cred = atomic_fs::backup_transactional(&p.credentials)?;
+    let backup_dot = match atomic_fs::backup_transactional(&p.dot_claude_json) {
+        Ok(handle) => handle,
+        Err(e) => {
+            atomic_fs::discard(&backup_cred);
+            return Err(e);
+        }
+    };
+
+    // 6. Write the target credential: its claudeAiOauth and account-bound keys,
+    //    removing the account-bound keys it lacks; mcpOAuth and every other key
+    //    preserved (G4).
+    if let Err(e) = backend.write_blob(&target.claude_ai_oauth, &target_bound) {
         rollback(&backup_cred, &backup_dot);
         return Err(CoreError::SwitchFailedRolledBack(e.to_string()));
     }
 
-    // 5. Write the identity cache for a clean HUD (G6). `fail_inject` simulates an
+    // 7. Write the identity cache for a clean HUD (G6). `fail_inject` simulates an
     //    IO fault AFTER the credential write to exercise the both-files rollback.
     let identity_write: Result<(), CoreError> = if fail_inject {
         Err(CoreError::Io("injected write failure (test)".to_string()))
@@ -290,7 +358,7 @@ fn switch_locked(
         return Err(CoreError::SwitchFailedRolledBack(e.to_string()));
     }
 
-    // 6. Build the non-secret result (no token crosses this boundary, G12).
+    // 8. Build the non-secret result (no token crosses this boundary, G12).
     let descriptor = credentials::descriptor_of(&target.claude_ai_oauth);
     let identity = ActiveIdentity {
         kind: "account".to_string(),
@@ -1021,6 +1089,7 @@ mod tests {
             }),
             oauth_account: None,
             user_id: None,
+            account_bound: None,
         };
         keyring_store::vault_put(id, &serde_json::to_string(&stored).unwrap()).unwrap();
 
@@ -1033,6 +1102,7 @@ mod tests {
             }),
             oauth_account: None,
             user_id: None,
+            account_bound: None,
         };
         let stale_fp = oauth::fingerprint(&json!({"refreshToken": "rt-older"}));
         let written = vault_put_cas(id, &stale_fp, &ours).unwrap();
@@ -1065,6 +1135,7 @@ mod tests {
             claude_ai_oauth: json!({"accessToken": "", "expiresAt": 0}),
             oauth_account: Some(json!({"accountUuid": "uuid-broken"})),
             user_id: Some("uid".into()),
+            account_bound: None,
         };
         keyring_store::vault_put("uuid-broken", &serde_json::to_string(&broken).unwrap()).unwrap();
 
@@ -1120,5 +1191,266 @@ mod tests {
 
         keyring_store::vault_delete("uuid-nobak").ok();
         keyring_store::vault_delete("uuid-live-a").ok();
+    }
+
+    // --- account-bound keys (spec switch-account-bound-keys) -----------------
+
+    /// `blob` with one more top-level key.
+    fn with_key(mut blob: Value, key: &str, value: Value) -> Value {
+        blob.as_object_mut().unwrap().insert(key.to_string(), value);
+        blob
+    }
+
+    fn stored(id: &str) -> VaultBlob {
+        serde_json::from_str(&keyring_store::vault_get(id).unwrap()).unwrap()
+    }
+
+    /// An entry written before account-bound keys were tracked.
+    fn put_unrecorded(id: &str, token: &str) {
+        let blob = VaultBlob {
+            claude_ai_oauth: cred_blob(token, "default_claude_max_5x")["claudeAiOauth"].clone(),
+            oauth_account: profile(id, "old@example.test").get("oauthAccount").cloned(),
+            user_id: Some(format!("uid-{id}")),
+            account_bound: None,
+        };
+        let raw = serde_json::to_string(&blob).unwrap();
+        assert!(!raw.contains("accountBound"), "an unrecorded entry has no field at all");
+        keyring_store::vault_put(id, &raw).unwrap();
+    }
+
+    #[test]
+    fn account_bound_keys_follow_their_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join(".credentials.json");
+        let dot = dir.path().join(".claude.json");
+        let backend = credentials::FileBackend::new(&cred);
+
+        // B is captured for the first time with its own design sign-in.
+        let b = with_key(
+            cred_blob("tok-ab-B", "default_claude_max_5x"),
+            "designOauth",
+            json!({ "refreshToken": "design-B" }),
+        );
+        write_file(&cred, &b);
+        write_file(&dot, &profile("uuid-ab-b", "b@example.test"));
+        capture_current(&backend, &dot).unwrap();
+
+        // A is live with its own design sign-in and a key cchive does not know.
+        let a = with_key(
+            with_key(
+                cred_blob("tok-ab-A", "default_claude_max_20x"),
+                "designOauth",
+                json!({ "refreshToken": "design-A" }),
+            ),
+            "someFutureKey",
+            json!({ "keep": true }),
+        );
+        write_file(&cred, &a);
+        write_file(&dot, &profile("uuid-ab-a", "a@example.test"));
+
+        let p = SwitchPaths::for_test(cred.clone(), dot.clone());
+        let result = switch_account_inner("uuid-ab-b", &p, &backend, &Offline, false).unwrap();
+
+        let live = atomic_fs::read_json_value(&cred).unwrap();
+        assert_eq!(live["claudeAiOauth"]["accessToken"], json!("tok-ab-B"));
+        assert_eq!(live["designOauth"], json!({ "refreshToken": "design-B" }));
+        assert_eq!(live["someFutureKey"], json!({ "keep": true }));
+        assert_eq!(live["mcpOAuth"]["plugin:demo|h"]["accessToken"], json!("MCP-SECRET"));
+        let a_bound = stored("uuid-ab-a").account_bound.expect("A's keys are recorded");
+        assert_eq!(a_bound["designOauth"], json!({ "refreshToken": "design-A" }));
+        let rendered = serde_json::to_string(&result).unwrap();
+        assert!(!rendered.contains("design-"), "the result carries no token: {rendered}");
+
+        // And back: A gets its own design sign-in again.
+        switch_account_inner("uuid-ab-a", &p, &backend, &Offline, false).unwrap();
+        let live = atomic_fs::read_json_value(&cred).unwrap();
+        assert_eq!(live["claudeAiOauth"]["accessToken"], json!("tok-ab-A"));
+        assert_eq!(live["designOauth"], json!({ "refreshToken": "design-A" }));
+        assert_eq!(
+            stored("uuid-ab-b").account_bound.unwrap()["designOauth"],
+            json!({ "refreshToken": "design-B" })
+        );
+
+        keyring_store::vault_delete("uuid-ab-a").ok();
+        keyring_store::vault_delete("uuid-ab-b").ok();
+    }
+
+    #[test]
+    fn a_target_without_account_bound_keys_removes_the_live_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join(".credentials.json");
+        let dot = dir.path().join(".claude.json");
+        let backend = credentials::FileBackend::new(&cred);
+
+        write_file(&cred, &cred_blob("tok-ab-C", "default_claude_max_5x"));
+        write_file(&dot, &profile("uuid-ab-c", "c@example.test"));
+        capture_current(&backend, &dot).unwrap();
+
+        let d = with_key(
+            with_key(
+                cred_blob("tok-ab-D", "default_claude_max_20x"),
+                "designOauth",
+                json!({ "refreshToken": "design-D" }),
+            ),
+            "cloudSessionsOauth",
+            json!({ "organizationUuid": "org-d" }),
+        );
+        write_file(&cred, &d);
+        write_file(&dot, &profile("uuid-ab-d", "d@example.test"));
+
+        let p = SwitchPaths::for_test(cred.clone(), dot.clone());
+        switch_account_inner("uuid-ab-c", &p, &backend, &Offline, false).unwrap();
+
+        let live = atomic_fs::read_json_value(&cred).unwrap();
+        assert!(live.get("designOauth").is_none(), "C has no design sign-in");
+        assert!(live.get("cloudSessionsOauth").is_none());
+        assert_eq!(live["mcpOAuth"]["plugin:demo|h"]["accessToken"], json!("MCP-SECRET"));
+        let d_bound = stored("uuid-ab-d").account_bound.unwrap();
+        assert_eq!(d_bound.len(), 2, "both of D's keys are kept for D");
+
+        keyring_store::vault_delete("uuid-ab-c").ok();
+        keyring_store::vault_delete("uuid-ab-d").ok();
+    }
+
+    #[test]
+    fn keys_beside_an_unrecorded_entry_are_not_given_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join(".credentials.json");
+        let dot = dir.path().join(".claude.json");
+        let backend = credentials::FileBackend::new(&cred);
+
+        // Both entries predate tracking. The live design sign-in may have been
+        // left behind by an older cchive, so it is nobody's.
+        put_unrecorded("uuid-ab-e", "tok-ab-E-old");
+        put_unrecorded("uuid-ab-f", "tok-ab-F");
+        let e = with_key(
+            cred_blob("tok-ab-E", "default_claude_max_20x"),
+            "designOauth",
+            json!({ "refreshToken": "design-unknown" }),
+        );
+        write_file(&cred, &e);
+        write_file(&dot, &profile("uuid-ab-e", "e@example.test"));
+
+        let p = SwitchPaths::for_test(cred.clone(), dot.clone());
+        switch_account_inner("uuid-ab-f", &p, &backend, &Offline, false).unwrap();
+
+        let live = atomic_fs::read_json_value(&cred).unwrap();
+        assert!(live.get("designOauth").is_none(), "the unattributed key is not carried on");
+        let e_raw = keyring_store::vault_get("uuid-ab-e").unwrap();
+        assert!(!e_raw.contains("design-unknown"), "and not recorded for E");
+        assert!(stored("uuid-ab-e").account_bound.is_none(), "E stays unrecorded");
+        assert!(stored("uuid-ab-e").claude_ai_oauth["accessToken"] == json!("tok-ab-E"));
+        assert_eq!(
+            stored("uuid-ab-f").account_bound,
+            Some(Map::new()),
+            "the target is recorded before it goes live"
+        );
+
+        keyring_store::vault_delete("uuid-ab-e").ok();
+        keyring_store::vault_delete("uuid-ab-f").ok();
+    }
+
+    #[test]
+    fn an_unrecorded_entry_with_nothing_live_becomes_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join(".credentials.json");
+        let dot = dir.path().join(".claude.json");
+        let backend = credentials::FileBackend::new(&cred);
+
+        write_file(&cred, &cred_blob("tok-ab-H", "default_claude_max_5x"));
+        write_file(&dot, &profile("uuid-ab-h", "h@example.test"));
+        capture_current(&backend, &dot).unwrap();
+
+        put_unrecorded("uuid-ab-g", "tok-ab-G-old");
+        write_file(&cred, &cred_blob("tok-ab-G", "default_claude_max_20x"));
+        write_file(&dot, &profile("uuid-ab-g", "g@example.test"));
+
+        let p = SwitchPaths::for_test(cred.clone(), dot.clone());
+        switch_account_inner("uuid-ab-h", &p, &backend, &Offline, false).unwrap();
+        assert_eq!(stored("uuid-ab-g").account_bound, Some(Map::new()));
+
+        keyring_store::vault_delete("uuid-ab-g").ok();
+        keyring_store::vault_delete("uuid-ab-h").ok();
+    }
+
+    #[test]
+    fn a_failed_switch_restores_the_account_bound_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join(".credentials.json");
+        let dot = dir.path().join(".claude.json");
+        let backend = credentials::FileBackend::new(&cred);
+
+        let t = with_key(
+            cred_blob("tok-ab-T", "default_claude_max_5x"),
+            "designOauth",
+            json!({ "refreshToken": "design-T" }),
+        );
+        write_file(&cred, &t);
+        write_file(&dot, &profile("uuid-ab-t", "t@example.test"));
+        capture_current(&backend, &dot).unwrap();
+
+        let c = with_key(
+            cred_blob("tok-ab-K", "default_claude_max_20x"),
+            "designOauth",
+            json!({ "refreshToken": "design-K" }),
+        );
+        write_file(&cred, &c);
+        write_file(&dot, &profile("uuid-ab-k", "k@example.test"));
+        let pre_cred = std::fs::read(&cred).unwrap();
+        let pre_dot = std::fs::read(&dot).unwrap();
+
+        let p = SwitchPaths::for_test(cred.clone(), dot.clone());
+        let err = switch_account_inner("uuid-ab-t", &p, &backend, &Offline, true).unwrap_err();
+        assert!(matches!(err, CoreError::SwitchFailedRolledBack(_)), "got {err:?}");
+        assert_eq!(std::fs::read(&cred).unwrap(), pre_cred, "design-K is back in place");
+        assert_eq!(std::fs::read(&dot).unwrap(), pre_dot);
+
+        keyring_store::vault_delete("uuid-ab-t").ok();
+        keyring_store::vault_delete("uuid-ab-k").ok();
+    }
+
+    #[test]
+    fn a_held_design_refresh_lock_makes_the_switch_a_zero_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join(".credentials.json");
+        let dot = dir.path().join(".claude.json");
+        let backend = credentials::FileBackend::new(&cred);
+
+        write_file(&cred, &cred_blob("tok-ab-M", "default_claude_max_5x"));
+        write_file(&dot, &profile("uuid-ab-m", "m@example.test"));
+        capture_current(&backend, &dot).unwrap();
+
+        let n = with_key(
+            cred_blob("tok-ab-N", "default_claude_max_20x"),
+            "designOauth",
+            json!({ "refreshToken": "design-N" }),
+        );
+        write_file(&cred, &n);
+        write_file(&dot, &profile("uuid-ab-n", "n@example.test"));
+        let before_cred = std::fs::read(&cred).unwrap();
+        let before_dot = std::fs::read(&dot).unwrap();
+
+        // Claude Code is refreshing N's design token right now.
+        let p = SwitchPaths::for_test(cred.clone(), dot.clone());
+        std::fs::create_dir(&p.lock_design).unwrap();
+
+        let err = switch_account_inner("uuid-ab-m", &p, &backend, &Offline, false).unwrap_err();
+        assert!(matches!(err, CoreError::LockBusy(_)), "got {err:?}");
+        assert_eq!(std::fs::read(&cred).unwrap(), before_cred);
+        assert_eq!(std::fs::read(&dot).unwrap(), before_dot);
+        assert!(!keyring_store::vault_has("uuid-ab-n").unwrap(), "nothing was captured");
+        assert!(!p.lock_primary.exists(), "the credential locks were never taken");
+
+        keyring_store::vault_delete("uuid-ab-m").ok();
+    }
+
+    #[test]
+    fn vault_entries_without_the_field_still_read() {
+        let old = r#"{"claudeAiOauth":{"accessToken":"x","expiresAt":1},"userID":"u"}"#;
+        let blob: VaultBlob = serde_json::from_str(old).unwrap();
+        assert!(blob.account_bound.is_none());
+        let recorded = VaultBlob { account_bound: Some(Map::new()), ..blob };
+        let raw = serde_json::to_string(&recorded).unwrap();
+        assert!(raw.contains(r#""accountBound":{}"#), "an empty record is still written: {raw}");
     }
 }

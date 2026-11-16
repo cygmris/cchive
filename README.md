@@ -15,6 +15,8 @@ your local usage — all on your machine, nothing leaving your device. It runs a
 - **Account switching** — capture the account you're signed into in Claude Code and switch
   between saved accounts. Switches are atomic and reversible (capture → backup → write →
   verify → rollback on failure) and preserve your per-MCP OAuth tokens (`mcpOAuth`).
+  Sign-ins that belong to one account, such as its Claude Design login from `/design-login`,
+  are saved with that account and restored when you switch back.
 - **Codex account switching** — the same safe switch for OpenAI Codex: capture and flip
   between saved `~/.codex/auth.json` logins (ChatGPT or API-key), atomic and backup-first,
   with the plan (e.g. ChatGPT Pro) shown per account. Claude and Codex live side by side.

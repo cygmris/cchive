@@ -18,6 +18,17 @@
 //! the backup taken alongside it keeps a pre-rotation refresh token. Under the
 //! lock, Claude Code's re-read instead sees the swapped, unexpired credential
 //! and skips its refresh.
+//!
+//! Two more tokens in the same store have their own refresh lock, beside the
+//! credential: `.design_oauth_refresh.lock` (`designOauth`, the `/design-login`
+//! token) and `.cloud_sessions_oauth_refresh.lock` (`cloudSessionsOauth`), both
+//! taken through the same locking helper. The design refresh saves only if the
+//! stored token is still the one it refreshed from, and otherwise revokes the
+//! new refresh token it just got — so a swap that moves `designOauth`
+//! mid-refresh would leave that account's design sign-in revoked. A switch
+//! takes these two first and the credential locks after them: Claude Code's
+//! main refresh holds the credential locks and never waits on these two, so
+//! this order cannot deadlock with it.
 #![allow(dead_code)] // wired up by the switch flow in a later task
 
 use std::fs;
@@ -43,6 +54,16 @@ pub const ACQUIRE_TIMEOUT_MS: u64 = 15_000;
 /// Primary credential lock, next to the credential itself.
 pub fn oauth_refresh_lock_path() -> PathBuf {
     paths::claude_dir().join(".oauth_refresh.lock")
+}
+
+/// Claude Code's lock around refreshing `designOauth`, beside the credential.
+pub fn design_refresh_lock_path() -> PathBuf {
+    paths::claude_dir().join(".design_oauth_refresh.lock")
+}
+
+/// Claude Code's lock around refreshing `cloudSessionsOauth`, beside the credential.
+pub fn cloud_sessions_refresh_lock_path() -> PathBuf {
+    paths::claude_dir().join(".cloud_sessions_oauth_refresh.lock")
 }
 
 /// Legacy credential lock (`~/.claude.lock`), still taken for compatibility.
@@ -173,29 +194,37 @@ fn age_ms(path: &Path) -> Option<u64> {
         .map(|d| d.as_millis() as u64)
 }
 
-/// Run `f` while holding both credential locks, in Claude Code's own order.
+/// Run `f` while holding every lock a switch needs: the design and
+/// cloud-sessions refresh locks, then the two credential locks in Claude
+/// Code's own order.
 ///
-/// Both are released on every path out, including a panic-free early return
-/// from `f`. Failing to take either is `LockBusy`, and `f` never runs — the
-/// caller must treat that as a zero-change outcome.
+/// All are released on every path out, including a panic-free early return
+/// from `f`. Failing to take any of them is `LockBusy`, and `f` never runs —
+/// the caller must treat that as a zero-change outcome.
 pub fn with_claude_locks<T>(f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
     with_locks_at(
-        &oauth_refresh_lock_path(),
-        &legacy_lock_path(),
+        &[
+            &design_refresh_lock_path(),
+            &cloud_sessions_refresh_lock_path(),
+            &oauth_refresh_lock_path(),
+            &legacy_lock_path(),
+        ],
         ACQUIRE_TIMEOUT_MS,
         f,
     )
 }
 
-/// `with_claude_locks` against explicit paths (tests need no home directory).
+/// Take `locks` in the order given, then run `f` (tests pass temp paths).
 pub fn with_locks_at<T>(
-    primary: &Path,
-    legacy: &Path,
+    locks: &[&Path],
     timeout_ms: u64,
     f: impl FnOnce() -> Result<T, CoreError>,
 ) -> Result<T, CoreError> {
-    let _primary = acquire(primary, CRED_LOCK_STALE_MS, timeout_ms)?;
-    let _legacy = acquire(legacy, CRED_LOCK_STALE_MS, timeout_ms)?;
+    let mut held = Vec::with_capacity(locks.len());
+    for lock in locks {
+        // An early `?` drops `held`, releasing every lock taken so far.
+        held.push(acquire(lock, CRED_LOCK_STALE_MS, timeout_ms)?);
+    }
     f()
 }
 
@@ -244,7 +273,7 @@ mod tests {
         let primary = dir.path().join(".oauth_refresh.lock");
         let legacy = dir.path().join(".claude.lock");
 
-        let out = with_locks_at(&primary, &legacy, 1_000, || {
+        let out = with_locks_at(&[&primary, &legacy], 1_000, || {
             assert!(primary.exists() && legacy.exists());
             Ok(42)
         })
@@ -261,7 +290,7 @@ mod tests {
         fs::create_dir(&legacy).unwrap();
 
         let mut ran = false;
-        let err = with_locks_at(&primary, &legacy, 200, || {
+        let err = with_locks_at(&[&primary, &legacy], 200, || {
             ran = true;
             Ok(())
         })
@@ -270,6 +299,28 @@ mod tests {
         assert!(!ran, "a contended lock must be a zero-change outcome");
         // The primary we did take is released again on the way out.
         assert!(!primary.exists());
+    }
+
+    #[test]
+    fn a_held_third_lock_releases_the_first_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let design = dir.path().join(".design_oauth_refresh.lock");
+        let cloud = dir.path().join(".cloud_sessions_oauth_refresh.lock");
+        let primary = dir.path().join(".oauth_refresh.lock");
+        let legacy = dir.path().join(".claude.lock");
+        fs::create_dir(&primary).unwrap();
+
+        let mut ran = false;
+        let err = with_locks_at(&[&design, &cloud, &primary, &legacy], 200, || {
+            ran = true;
+            Ok(())
+        })
+        .expect_err("the credential lock is held");
+        assert!(matches!(err, CoreError::LockBusy(_)));
+        assert!(!ran);
+        assert!(!design.exists() && !cloud.exists(), "locks taken earlier are released");
+        assert!(!legacy.exists(), "a lock after the held one is never taken");
+        assert!(primary.exists(), "the other holder's lock is left alone");
     }
 
     #[test]
