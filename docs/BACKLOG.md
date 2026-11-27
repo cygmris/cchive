@@ -8,7 +8,7 @@
 |----|------|--------|------|------|
 | switch-clears-gateway | 点账号时自动关闭网关；Claude clear 只删网关键；Codex clear 保留 provider 表 | P1 | spec'd | .spec-workflow/specs/switch-clears-gateway |
 | codex-daemon-restart-prompt | apply 改动 Codex 网关表后，守护进程启动得更早时显示横幅 + 「Restart Codex daemon」按钮 | P1 | spec'd | .spec-workflow/specs/codex-daemon-restart-prompt |
-| grok-stale-saved-copy | Grok 已保存副本随 auth.json 同步（切号前回存 + 读身份时同步）；显示副本新旧；登出状态显示说明 | P1 | spec'd | .spec-workflow/specs/grok-stale-saved-copy |
+| grok-stale-saved-copy | Grok 已保存副本随 auth.json 同步（切号前回存 + 后台每 5 分钟同步）；显示副本新旧；登出状态显示说明 | P1 | spec'd | .spec-workflow/specs/grok-stale-saved-copy |
 
 ## 人工决策项（goal 内只备料不执行）
 
