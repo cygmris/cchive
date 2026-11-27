@@ -15,6 +15,16 @@ import { AccountAvatar, initialsOf } from "@/app/AccountSwitcher";
 import { useRemoveGrokAccount, useSwitchGrokAccount } from "@/lib/queries";
 import type { GrokAccountMeta } from "@/lib/types";
 
+/** "3d ago" / "5h ago" / "12m ago" / "just now" for an epoch-ms timestamp. */
+export function savedCopyAge(savedAt: number, now: number): string {
+  const minutes = Math.floor((now - savedAt) / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
 export interface GrokAccountRowProps {
   account: GrokAccountMeta;
   active: boolean;
@@ -137,6 +147,19 @@ export function GrokAccountRow({
             }}
           >
             {email}
+          </span>
+        )}
+        {!active && account.savedAt != null && (
+          <span
+            title="The saved tokens are from the last time this account was the live Grok login. An old copy may have expired — if Grok asks you to log in after switching, run grok login and add the account again."
+            style={{
+              marginTop: 2,
+              fontFamily: "var(--font-sans)",
+              fontSize: "var(--fs-mono-sm)",
+              color: "var(--text-3)",
+            }}
+          >
+            Saved copy from {savedCopyAge(account.savedAt, Date.now())}
           </span>
         )}
       </div>

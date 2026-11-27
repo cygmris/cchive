@@ -236,6 +236,7 @@ const DEMO_GROK_ACCOUNTS: GrokAccountMeta[] = [
     email: "lucas.moreau@gmail.com",
     plan: "SuperGrok Heavy",
     lastUsed: null,
+    savedAt: null,
   },
   {
     id: "grok-demo-studio",
@@ -243,6 +244,7 @@ const DEMO_GROK_ACCOUNTS: GrokAccountMeta[] = [
     email: "lucas@rivoli.dev",
     plan: "SuperGrok",
     lastUsed: null,
+    savedAt: null,
   },
 ];
 

@@ -9,6 +9,7 @@
 //! `unified.jsonl` — never a JWT `tier` number.
 
 use std::path::Path;
+use std::time::SystemTime;
 
 use chrono::DateTime;
 use serde_json::Value;
@@ -36,9 +37,22 @@ pub fn add_grok_account_from_active() -> Result<GrokAccountMeta, CoreError> {
     capture_grok_at(&paths::grok_auth_path(), &paths::grok_logs_path())
 }
 
+/// One look of the background sync: when `auth.json` changed since
+/// `synced_mtime`, bring the live account's saved copy up to date. Returns the
+/// id of the saved account whose copy was rewritten, if any.
+pub fn sync_live_grok_account_if_changed(
+    synced_mtime: &mut Option<SystemTime>,
+) -> Option<String> {
+    sync_if_changed_at(&paths::grok_auth_path(), synced_mtime)
+}
+
 /// Switch the live `auth.json` to saved account `id` (atomic, backup-first,
-/// rollback on failure) and return the new active identity.
-pub fn switch_grok_account(target_id: &str) -> Result<GrokIdentity, CoreError> {
+/// rollback on failure). The outgoing account's saved copy is refreshed from
+/// the live file first. Returns the new active identity and the id of the
+/// outgoing saved account when its copy was rewritten.
+pub fn switch_grok_account(
+    target_id: &str,
+) -> Result<(GrokIdentity, Option<String>), CoreError> {
     switch_grok_inner(
         target_id,
         &paths::grok_auth_path(),
@@ -172,7 +186,50 @@ fn capture_grok_at(auth_path: &Path, log_path: &Path) -> Result<GrokAccountMeta,
         email,
         plan,
         last_used: None,
+        saved_at: None,
     })
+}
+
+/// Copy the live `auth.json` into the vault when it belongs to a saved account
+/// and differs from the saved copy. grok mints new tokens every few hours while
+/// an account is live; a saved copy that is not kept in step holds tokens that
+/// `auth.x.ai` may no longer accept, and grok empties `auth.json` when a
+/// refresh with them is rejected.
+///
+/// Returns the account id only when the copy was rewritten. A copy that already
+/// equals the live file is not "freshly saved": cchive itself puts old copies
+/// into `auth.json` on a switch, and those must keep their age.
+fn sync_live_to_vault_at(auth_path: &Path) -> Result<Option<String>, CoreError> {
+    let Ok(text) = std::fs::read_to_string(auth_path) else {
+        return Ok(None);
+    };
+    let Ok(auth) = serde_json::from_str::<Value>(&text) else {
+        return Ok(None);
+    };
+    if first_session(&auth).is_none() {
+        return Ok(None);
+    }
+    let id = account_id_of(&auth);
+    if !keyring_store::grok_vault_has(&id)? {
+        return Ok(None);
+    }
+    if keyring_store::grok_vault_get(&id)? == text {
+        return Ok(None);
+    }
+    keyring_store::grok_vault_put(&id, &text)?;
+    Ok(Some(id))
+}
+
+/// Skip the keyring entirely while `auth.json` has the mtime that was last
+/// synced. A failed sync leaves `synced_mtime` alone, so the next look retries.
+fn sync_if_changed_at(auth_path: &Path, synced_mtime: &mut Option<SystemTime>) -> Option<String> {
+    let mtime = std::fs::metadata(auth_path).and_then(|m| m.modified()).ok()?;
+    if *synced_mtime == Some(mtime) {
+        return None;
+    }
+    let rewritten = sync_live_to_vault_at(auth_path).ok()?;
+    *synced_mtime = Some(mtime);
+    rewritten
 }
 
 fn switch_grok_inner(
@@ -180,10 +237,13 @@ fn switch_grok_inner(
     auth_path: &Path,
     log_path: &Path,
     fail_inject: bool,
-) -> Result<GrokIdentity, CoreError> {
+) -> Result<(GrokIdentity, Option<String>), CoreError> {
     if !keyring_store::grok_vault_has(target_id)? {
         return Err(CoreError::AccountNotFound(target_id.to_string()));
     }
+    // Before the live file is overwritten: nothing has been written yet, so a
+    // failure here leaves `auth.json` as it was.
+    let outgoing = sync_live_to_vault_at(auth_path)?;
     let payload = keyring_store::grok_vault_get(target_id)?;
     let backup = atomic_fs::backup(auth_path)?;
     if let Err(e) = atomic_fs::atomic_write(auth_path, payload.as_bytes(), Some(0o600)) {
@@ -202,7 +262,10 @@ fn switch_grok_inner(
     }
     let auth: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
     let plan = read_subscription_tier(log_path);
-    Ok(identity_from_auth(&auth, plan).unwrap_or_else(grok_none_identity))
+    Ok((
+        identity_from_auth(&auth, plan).unwrap_or_else(grok_none_identity),
+        outgoing,
+    ))
 }
 
 /// Tail `unified.jsonl` and return the last `ctx.subscriptionTier` on a line
@@ -355,7 +418,8 @@ mod tests {
         assert_eq!(meta2.id, meta.id);
 
         std::fs::write(&auth_path, "{}").unwrap();
-        let id = switch_grok_inner(&meta.id, &auth_path, &log_path, false).unwrap();
+        let (id, outgoing) = switch_grok_inner(&meta.id, &auth_path, &log_path, false).unwrap();
+        assert!(outgoing.is_none(), "an empty auth.json has no account to save");
         assert_eq!(id.email.as_deref(), Some("capture@example.dev"));
         assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), payload);
     }
@@ -373,7 +437,9 @@ mod tests {
         let meta_b = capture_grok_at(&auth_path, &log_path).unwrap();
         assert_ne!(meta_a.id, meta_b.id);
 
-        let switched = switch_grok_inner(&meta_a.id, &auth_path, &log_path, false).unwrap();
+        let (switched, outgoing) =
+            switch_grok_inner(&meta_a.id, &auth_path, &log_path, false).unwrap();
+        assert!(outgoing.is_none(), "B's copy already equals the live file");
         assert_eq!(switched.email.as_deref(), Some("a@example.dev"));
         assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), a);
     }
@@ -444,6 +510,144 @@ mod tests {
         assert!(!id_json.contains("\"plan\":5"));
         // The JWT payload encodes tier 5; it must not become the plan label.
         assert_ne!(identity.plan.as_deref(), Some("5"));
+    }
+
+    /// `oidc_auth` with a marker field, standing in for the tokens grok mints
+    /// on a refresh: same account, different file content.
+    fn refreshed(payload: &str, marker: &str) -> String {
+        let mut v: Value = serde_json::from_str(payload).unwrap();
+        for entry in v.as_object_mut().unwrap().values_mut() {
+            entry["refresh_token"] = Value::String(marker.to_string());
+        }
+        v.to_string()
+    }
+
+    #[test]
+    fn sync_updates_a_saved_copy_that_fell_behind_the_live_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let log_path = dir.path().join("no-log");
+        let old = oidc_auth("sync@example.dev", "uid-sync", "Syn");
+        std::fs::write(&auth_path, &old).unwrap();
+        let meta = capture_grok_at(&auth_path, &log_path).unwrap();
+        assert!(
+            sync_live_to_vault_at(&auth_path).unwrap().is_none(),
+            "an identical copy is not a fresh save"
+        );
+
+        let fresh = refreshed(&old, "rt-after-refresh");
+        std::fs::write(&auth_path, &fresh).unwrap();
+        assert_eq!(
+            sync_live_to_vault_at(&auth_path).unwrap().as_deref(),
+            Some(meta.id.as_str())
+        );
+        assert_eq!(keyring_store::grok_vault_get(&meta.id).unwrap(), fresh);
+    }
+
+    #[test]
+    fn sync_ignores_logins_that_are_not_saved_and_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        std::fs::write(
+            &auth_path,
+            oidc_auth("unsaved@example.dev", "uid-unsaved", "Uns"),
+        )
+        .unwrap();
+        assert!(sync_live_to_vault_at(&auth_path).unwrap().is_none());
+        assert!(!keyring_store::grok_vault_has("grok-uid-unsaved").unwrap());
+
+        std::fs::write(&auth_path, "{}").unwrap();
+        assert!(sync_live_to_vault_at(&auth_path).unwrap().is_none());
+        std::fs::write(&auth_path, "not json").unwrap();
+        assert!(sync_live_to_vault_at(&auth_path).unwrap().is_none());
+        assert!(sync_live_to_vault_at(&dir.path().join("missing.json"))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn switch_saves_the_outgoing_accounts_newer_tokens_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let log_path = dir.path().join("no-log");
+        let a = oidc_auth("out@example.dev", "uid-out", "Out");
+        let b = oidc_auth("in@example.dev", "uid-in", "Inn");
+        std::fs::write(&auth_path, &b).unwrap();
+        let meta_b = capture_grok_at(&auth_path, &log_path).unwrap();
+        std::fs::write(&auth_path, &a).unwrap();
+        let meta_a = capture_grok_at(&auth_path, &log_path).unwrap();
+
+        // grok refreshes A while it is live; the saved copy of A is now behind.
+        let a_fresh = refreshed(&a, "rt-a-after-refresh");
+        std::fs::write(&auth_path, &a_fresh).unwrap();
+
+        let (identity, outgoing) =
+            switch_grok_inner(&meta_b.id, &auth_path, &log_path, false).unwrap();
+        assert_eq!(identity.email.as_deref(), Some("in@example.dev"));
+        assert_eq!(outgoing.as_deref(), Some(meta_a.id.as_str()));
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), b);
+        assert_eq!(
+            keyring_store::grok_vault_get(&meta_a.id).unwrap(),
+            a_fresh,
+            "switching back to A must restore the tokens it had when it left"
+        );
+    }
+
+    #[test]
+    fn switching_into_an_old_copy_does_not_count_as_saving_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let log_path = dir.path().join("no-log");
+        let old = oidc_auth("old@example.dev", "uid-old-copy", "Old");
+        std::fs::write(&auth_path, &old).unwrap();
+        let meta = capture_grok_at(&auth_path, &log_path).unwrap();
+        std::fs::write(&auth_path, "{}").unwrap();
+
+        // cchive writes the old copy into auth.json; the background look that
+        // follows sees a changed file holding exactly what the vault holds.
+        switch_grok_inner(&meta.id, &auth_path, &log_path, false).unwrap();
+        let mut synced = None;
+        assert!(sync_if_changed_at(&auth_path, &mut synced).is_none());
+        assert!(synced.is_some(), "the look itself succeeded");
+    }
+
+    #[test]
+    fn background_look_syncs_only_when_the_file_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let log_path = dir.path().join("no-log");
+        let old = oidc_auth("tick@example.dev", "uid-tick", "Tic");
+        std::fs::write(&auth_path, &old).unwrap();
+        let meta = capture_grok_at(&auth_path, &log_path).unwrap();
+        let mut synced = None;
+        assert!(sync_if_changed_at(&auth_path, &mut synced).is_none());
+
+        // Same mtime: the keyring is not consulted, so a differing vault stays.
+        keyring_store::grok_vault_put(&meta.id, "MARKER").unwrap();
+        assert!(sync_if_changed_at(&auth_path, &mut synced).is_none());
+        assert_eq!(keyring_store::grok_vault_get(&meta.id).unwrap(), "MARKER");
+
+        // grok refreshes: new content, new mtime.
+        let fresh = refreshed(&old, "rt-tick-refresh");
+        std::fs::write(&auth_path, &fresh).unwrap();
+        let later = synced.unwrap() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&auth_path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(
+            sync_if_changed_at(&auth_path, &mut synced).as_deref(),
+            Some(meta.id.as_str())
+        );
+        assert_eq!(keyring_store::grok_vault_get(&meta.id).unwrap(), fresh);
+        assert_eq!(synced, Some(later));
+
+        // No file: nothing to do, nothing recorded.
+        let mut none = None;
+        assert!(sync_if_changed_at(&dir.path().join("missing.json"), &mut none).is_none());
+        assert!(none.is_none());
     }
 
     #[test]

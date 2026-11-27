@@ -4,6 +4,8 @@
 //! carries labels + non-secret metadata only; the `auth.json` payload (`key` /
 //! `refresh_token`) stays in the Rust core and never crosses this IPC boundary.
 
+use std::time::Duration;
+
 use tauri::{AppHandle, Runtime};
 
 use super::{read_index, write_index};
@@ -23,6 +25,43 @@ pub fn list_grok_accounts<R: Runtime>(
     read_index(&app, GROK_ACCOUNTS_FILE, GROK_ACCOUNTS_KEY)
 }
 
+fn now_ms() -> i64 {
+    crate::core::atomic_fs::now_millis() as i64
+}
+
+/// Record in the index that the saved copy of account `id` was just rewritten
+/// from the live `auth.json`.
+fn mark_saved<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), CoreError> {
+    let mut accounts: Vec<GrokAccountMeta> =
+        read_index(app, GROK_ACCOUNTS_FILE, GROK_ACCOUNTS_KEY)?;
+    let Some(account) = accounts.iter_mut().find(|a| a.id == id) else {
+        return Ok(());
+    };
+    account.saved_at = Some(now_ms());
+    write_index(app, GROK_ACCOUNTS_FILE, GROK_ACCOUNTS_KEY, &accounts)
+}
+
+/// How often the background thread looks at the live `auth.json`.
+const SAVED_COPY_SYNC_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Keep the saved copy of the live Grok account in step with `auth.json` for as
+/// long as cchive runs: grok rewrites the file each time it refreshes its tokens,
+/// and `grok login` can replace the account without cchive being involved.
+/// On-disk effect: when `auth.json` changed since the last look, its login is a
+/// saved account and the copy differs, rewrites that account's keyring copy and
+/// its `savedAt`.
+pub fn spawn_saved_copy_sync<R: Runtime>(app: AppHandle<R>) {
+    std::thread::spawn(move || {
+        let mut synced_mtime = None;
+        loop {
+            if let Some(id) = grok::sync_live_grok_account_if_changed(&mut synced_mtime) {
+                let _ = mark_saved(&app, &id);
+            }
+            std::thread::sleep(SAVED_COPY_SYNC_INTERVAL);
+        }
+    });
+}
+
 /// Report the active Grok identity (label/email/plan/expiry).
 /// On-disk effect: reads `~/.grok/auth.json` and the billing log tail; writes nothing.
 #[tauri::command]
@@ -37,7 +76,8 @@ pub fn get_active_grok_identity() -> Result<GrokIdentity, CoreError> {
 pub fn add_grok_account_from_active<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<GrokAccountMeta, CoreError> {
-    let meta = grok::add_grok_account_from_active()?;
+    let mut meta = grok::add_grok_account_from_active()?;
+    meta.saved_at = Some(now_ms());
     let mut accounts: Vec<GrokAccountMeta> =
         read_index(&app, GROK_ACCOUNTS_FILE, GROK_ACCOUNTS_KEY)?;
     accounts.retain(|a| a.id != meta.id);
@@ -47,11 +87,32 @@ pub fn add_grok_account_from_active<R: Runtime>(
 }
 
 /// Switch the active Grok account to `id`.
-/// On-disk effect: backs up then atomically rewrites `~/.grok/auth.json`;
-/// rolls back on any failure. Touches no Claude/Codex file and no Grok config.
+/// On-disk effect: first saves the outgoing account's live tokens back to its
+/// keyring copy, then backs up and atomically rewrites `~/.grok/auth.json`;
+/// rolls back if that write fails. Then records `savedAt` / `lastUsed` in the
+/// index — the switch has already happened by then, so an index failure does
+/// not fail it. Touches no Claude/Codex file and no Grok config.
 #[tauri::command]
-pub fn switch_grok_account(id: String) -> Result<GrokIdentity, CoreError> {
-    grok::switch_grok_account(&id)
+pub fn switch_grok_account<R: Runtime>(
+    app: AppHandle<R>,
+    id: String,
+) -> Result<GrokIdentity, CoreError> {
+    let (identity, outgoing) = grok::switch_grok_account(&id)?;
+    if let Ok(mut accounts) =
+        read_index::<R, GrokAccountMeta>(&app, GROK_ACCOUNTS_FILE, GROK_ACCOUNTS_KEY)
+    {
+        let now = now_ms();
+        for account in accounts.iter_mut() {
+            if outgoing.as_deref() == Some(account.id.as_str()) {
+                account.saved_at = Some(now);
+            }
+            if account.id == id {
+                account.last_used = Some(now);
+            }
+        }
+        let _ = write_index(&app, GROK_ACCOUNTS_FILE, GROK_ACCOUNTS_KEY, &accounts);
+    }
+    Ok(identity)
 }
 
 /// Remove a saved Grok account from the vault and the index.

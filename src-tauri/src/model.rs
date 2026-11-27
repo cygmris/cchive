@@ -375,6 +375,11 @@ pub struct GrokAccountMeta {
     pub plan: Option<String>,
     /// Epoch milliseconds of the last switch-in, if ever used.
     pub last_used: Option<i64>,
+    /// Epoch milliseconds when the saved copy was last written from the live
+    /// `auth.json` (capture, or a sync that found newer tokens).
+    /// `None` for copies saved before this was recorded.
+    #[serde(default)]
+    pub saved_at: Option<i64>,
 }
 
 /// The currently-active **Grok** identity, derived from `~/.grok/auth.json`.

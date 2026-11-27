@@ -64,6 +64,7 @@ pub fn run() {
         .setup(|app| {
             #[cfg(desktop)]
             tray::build_tray(app.handle())?;
+            commands::grok::spawn_saved_copy_sync(app.handle().clone());
             Ok(())
         })
         // The first finished page load is the evidence the render path works.

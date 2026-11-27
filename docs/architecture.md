@@ -50,6 +50,12 @@ This document captures the durable design that isn't obvious from the code alone
   the secret; identity is plaintext `email` / `first_name` / `user_id`; plan is
   the last `ctx.subscriptionTier` from `logs/unified.jsonl` (never a JWT `tier`).
   Namespace `app.cchive.grok.accounts`. Does not touch `config.toml` or sessions.
+  grok mints new tokens every few hours while an account is live, so the saved
+  copy is kept in step with the live file: before a switch overwrites
+  `auth.json`, and from a background check every five minutes while cchive runs. A saved copy whose
+  refresh token `auth.x.ai` rejects makes grok empty `auth.json`; cchive cannot
+  test a copy without spending its refresh token, so it shows each copy's age
+  (`savedAt`) instead.
 - `core/codex_provider` — the **Codex provider (gateway)** engine, the Codex twin of
   `core/providers`: surgically edits `~/.codex/config.toml` (via `toml_edit`, preserving
   the user's MCP servers / projects / comments) to set `model_provider` + a

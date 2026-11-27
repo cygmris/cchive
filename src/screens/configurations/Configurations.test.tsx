@@ -156,6 +156,7 @@ const GROK_ACCOUNTS: GrokAccountMeta[] = [
     email: "lucas.moreau@gmail.com",
     plan: "SuperGrok Heavy",
     lastUsed: null,
+    savedAt: null,
   },
   {
     id: "grok-2",
@@ -163,6 +164,7 @@ const GROK_ACCOUNTS: GrokAccountMeta[] = [
     email: "lucas@rivoli.dev",
     plan: "SuperGrok",
     lastUsed: null,
+    savedAt: null,
   },
 ];
 
@@ -493,6 +495,32 @@ describe("ConfigurationsScreen", () => {
     expect(screen.queryByText(/eyJ/)).not.toBeInTheDocument();
     expect(screen.queryByText(/refresh_token/)).not.toBeInTheDocument();
     expect(screen.getByText("Active")).toBeInTheDocument();
+  });
+
+  it("says Grok is signed out when auth.json has no login", async () => {
+    (ipc.getActiveGrokIdentity as Mock).mockResolvedValue(GROK_NONE);
+    renderScreen();
+    expect(
+      await screen.findByText(/Grok is signed out/),
+    ).toBeInTheDocument();
+  });
+
+  it("does not say signed out while a Grok account is live", async () => {
+    renderScreen();
+    await screen.findByText("Grok accounts");
+    await waitFor(() => expect(ipc.getActiveGrokIdentity).toHaveBeenCalled());
+    expect(screen.queryByText(/Grok is signed out/)).not.toBeInTheDocument();
+  });
+
+  it("shows how old an inactive Grok account's saved copy is", async () => {
+    (ipc.listGrokAccounts as Mock).mockResolvedValue([
+      GROK_ACCOUNTS[0],
+      { ...GROK_ACCOUNTS[1], savedAt: Date.now() - 3 * 86_400_000 },
+    ]);
+    renderScreen();
+    expect(
+      await screen.findByText("Saved copy from 3d ago"),
+    ).toBeInTheDocument();
   });
 
   it("selecting a Grok account row triggers a Grok switch", async () => {

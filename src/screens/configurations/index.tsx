@@ -610,15 +610,25 @@ export function ConfigurationsScreen() {
             ) : grokList.length === 0 ? (
               <GrokEmptyState onAdd={captureGrok} signedInAs={grokSignedInAs} />
             ) : (
-              grokList.map((account, i) => (
-                <GrokAccountRow
-                  key={account.id}
-                  account={account}
-                  index={i}
-                  divider={i > 0}
-                  active={grokAccountIsActive(account, grokIdentity)}
-                />
-              ))
+              <>
+                {grokIdentity?.kind === "none" && (
+                  <CardNote>
+                    Grok is signed out — ~/.grok/auth.json has no login. Pick
+                    an account below, or run grok login. If Grok asks you to log
+                    in again after you pick one, its saved copy has expired: run
+                    grok login, then Add current Grok account.
+                  </CardNote>
+                )}
+                {grokList.map((account, i) => (
+                  <GrokAccountRow
+                    key={account.id}
+                    account={account}
+                    index={i}
+                    divider={i > 0 || grokIdentity?.kind === "none"}
+                    active={grokAccountIsActive(account, grokIdentity)}
+                  />
+                ))}
+              </>
             )}
           </Card>
         </section>

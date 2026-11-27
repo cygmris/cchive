@@ -197,6 +197,9 @@ export interface GrokAccountMeta {
   /** Human plan from the billing log, e.g. "SuperGrok Heavy". Never a JWT tier. */
   plan: string | null;
   lastUsed: number | null;
+  /** Epoch ms when the saved copy was last written from the live `auth.json`;
+   * null for copies saved before this was recorded. */
+  savedAt: number | null;
 }
 
 /** The active Grok identity from `~/.grok/auth.json`. `kind`: "account" | "none".
