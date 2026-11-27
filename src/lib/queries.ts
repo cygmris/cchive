@@ -35,6 +35,7 @@ import type {
   ActiveIdentity,
   ActivityEntry,
   CodexAccountMeta,
+  CodexDaemonStatus,
   CodexIdentity,
   GrokAccountMeta,
   GrokIdentity,
@@ -83,6 +84,7 @@ export const queryKeys = {
   grokIdentity: ["grokIdentity"] as const,
   /** Saved Codex providers (gateways) + one provider's editor view. */
   codexProviders: ["codexProviders"] as const,
+  codexDaemonStatus: ["codexDaemonStatus"] as const,
   codexProvider: (id: string) => ["codexProvider", id] as const,
   envOverrides: ["envOverrides"] as const,
   settingsSummary: ["settingsSummary"] as const,
@@ -1590,6 +1592,7 @@ export function useApplyCodexProvider(): UseMutationResult<void, Error, string> 
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.codexProviders });
       void qc.invalidateQueries({ queryKey: queryKeys.codexIdentity });
+      void qc.invalidateQueries({ queryKey: queryKeys.codexDaemonStatus });
       recordActivity(qc, "provider", "Switched Codex to a gateway");
     },
   });
@@ -1603,6 +1606,31 @@ export function useClearCodexProvider(): UseMutationResult<void, Error, void> {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.codexProviders });
       void qc.invalidateQueries({ queryKey: queryKeys.codexIdentity });
+    },
+  });
+}
+
+/** Off-Tauri there is no daemon to probe: never prompt. */
+const DEMO_CODEX_DAEMON_STATUS: CodexDaemonStatus = {
+  running: false,
+  needsRestart: false,
+};
+
+/** Whether the Codex daemon predates the last gateway change (needs a restart). */
+export function useCodexDaemonStatus(): UseQueryResult<CodexDaemonStatus, Error> {
+  return useQuery({
+    queryKey: queryKeys.codexDaemonStatus,
+    queryFn: () => runQuery(DEMO_CODEX_DAEMON_STATUS, ipc.codexDaemonStatus),
+  });
+}
+
+/** Restart the Codex daemon so it loads the current gateway tables. */
+export function useRestartCodexDaemon(): UseMutationResult<void, Error, void> {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => runMutation(() => ipc.restartCodexDaemon()),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.codexDaemonStatus });
     },
   });
 }

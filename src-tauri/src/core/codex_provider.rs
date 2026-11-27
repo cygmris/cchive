@@ -114,7 +114,11 @@ pub fn delete(index: &Path, config_path: &Path, id: &str) -> Result<(), CoreErro
 /// Point Codex at provider `id`: surgically edit `config.toml` (model_provider +
 /// model + `[model_providers.<id>]` with the vaulted bearer token). `auth.json`
 /// is never touched; every other config key is preserved.
-pub fn apply(index: &Path, config_path: &Path, id: &str) -> Result<(), CoreError> {
+///
+/// Returns whether the `[model_providers.<id>]` table itself changed (created or
+/// edited). A running Codex daemon only knows the tables it loaded at startup,
+/// so that is what decides whether it needs a restart (`core::codex_daemon`).
+pub fn apply(index: &Path, config_path: &Path, id: &str) -> Result<bool, CoreError> {
     let meta = find(index, id)?;
     let token = match keyring_store::codex_provider_vault_get(id) {
         Ok(t) => Some(t),
@@ -140,6 +144,7 @@ pub fn apply(index: &Path, config_path: &Path, id: &str) -> Result<(), CoreError
         .as_table_mut()
         .ok_or_else(|| CoreError::InvalidInput("model_providers is not a table".to_string()))?;
 
+    let before = providers.get(id).and_then(Item::as_table).map(|t| t.to_string());
     let mut table = providers
         .get(id)
         .and_then(Item::as_table)
@@ -151,9 +156,11 @@ pub fn apply(index: &Path, config_path: &Path, id: &str) -> Result<(), CoreError
     if let Some(tok) = &token {
         table["experimental_bearer_token"] = value(tok.as_str());
     }
+    let table_changed = before.as_deref() != Some(table.to_string().as_str());
     providers.insert(id, Item::Table(table));
 
-    write_config(config_path, &doc.to_string())
+    write_config(config_path, &doc.to_string())?;
+    Ok(table_changed)
 }
 
 /// Switch back to the Codex account: remove only the top-level `model_provider`.
@@ -415,7 +422,7 @@ mod tests {
         .unwrap();
 
         let view = upsert(&index, input("GW", "https://gw/v1", None), Some("k".to_string())).unwrap();
-        apply(&index, &config, &view.id).unwrap();
+        assert!(apply(&index, &config, &view.id).unwrap(), "a new table counts as changed");
         // Sanity: active gateway is reported.
         let active = read_active_provider(&config).unwrap();
         assert_eq!(active.0, view.id);
@@ -429,8 +436,9 @@ mod tests {
         assert!(text.contains("[model_providers.other]"), "unrelated table kept");
         assert!(read_active_provider(&config).is_none());
 
-        // Re-applying after a clear works off the kept table.
-        apply(&index, &config, &view.id).unwrap();
+        // Re-applying after a clear works off the kept table — which is
+        // unchanged, so a running daemon already knows it.
+        assert!(!apply(&index, &config, &view.id).unwrap(), "table unchanged");
         assert_eq!(read_active_provider(&config).unwrap().0, view.id);
     }
 

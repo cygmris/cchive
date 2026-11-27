@@ -171,6 +171,13 @@ export interface CodexAccountMeta {
   lastUsed: number | null;
 }
 
+/** State of the Codex app-server daemon. `needsRestart`: it started before
+ * cchive last changed a gateway table, so it does not know that gateway yet. */
+export interface CodexDaemonStatus {
+  running: boolean;
+  needsRestart: boolean;
+}
+
 /** The active Codex identity from `~/.codex/auth.json` (or a gateway from
  * `config.toml`). `kind`: "account" | "apikey" | "provider" | "none". Never a token. */
 export interface CodexIdentity {

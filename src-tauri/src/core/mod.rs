@@ -14,6 +14,7 @@ pub mod credentials;
 pub mod keyring_store;
 pub mod claude_json;
 pub mod codex;
+pub mod codex_daemon;
 pub mod codex_provider;
 pub mod grok;
 pub mod grok_usage;

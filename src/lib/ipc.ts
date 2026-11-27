@@ -24,6 +24,7 @@ import type {
   AccountMeta,
   ActiveIdentity,
   CodexAccountMeta,
+  CodexDaemonStatus,
   CodexIdentity,
   GrokAccountMeta,
   GrokIdentity,
@@ -192,6 +193,18 @@ export function applyCodexProvider(id: string): Promise<void> {
 export function clearCodexProvider(): Promise<void> {
   ensureTauri("clear_codex_provider");
   return invoke<void>("clear_codex_provider");
+}
+
+/** Whether the Codex daemon is running and predates the last gateway change. */
+export function codexDaemonStatus(): Promise<CodexDaemonStatus> {
+  ensureTauri("codex_daemon_status");
+  return invoke<CodexDaemonStatus>("codex_daemon_status");
+}
+
+/** Restart the Codex daemon (interrupts running Codex sessions). */
+export function restartCodexDaemon(): Promise<void> {
+  ensureTauri("restart_codex_daemon");
+  return invoke<void>("restart_codex_daemon");
 }
 
 /** Dev/testing: the screen to open on launch (from `CCHIVE_INITIAL_SCREEN`).

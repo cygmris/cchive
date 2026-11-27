@@ -96,6 +96,8 @@ pub fn run() {
             commands::codex::delete_codex_provider,
             commands::codex::apply_codex_provider,
             commands::codex::clear_codex_provider,
+            commands::codex::codex_daemon_status,
+            commands::codex::restart_codex_daemon,
             commands::grok::list_grok_accounts,
             commands::grok::get_active_grok_identity,
             commands::grok::add_grok_account_from_active,

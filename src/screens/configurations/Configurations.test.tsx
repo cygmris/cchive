@@ -36,6 +36,8 @@ vi.mock("@/lib/ipc", () => ({
   deleteCodexProvider: vi.fn(),
   applyCodexProvider: vi.fn(),
   clearCodexProvider: vi.fn(),
+  codexDaemonStatus: vi.fn(),
+  restartCodexDaemon: vi.fn(),
   listGrokAccounts: vi.fn(),
   getActiveGrokIdentity: vi.fn(),
   addGrokAccountFromActive: vi.fn(),
@@ -213,6 +215,11 @@ beforeEach(() => {
   (ipc.listCodexAccounts as Mock).mockResolvedValue(CODEX_ACCOUNTS);
   (ipc.getActiveCodexIdentity as Mock).mockResolvedValue(CODEX_NONE);
   (ipc.switchCodexAccount as Mock).mockResolvedValue(CODEX_NONE);
+  (ipc.codexDaemonStatus as Mock).mockResolvedValue({
+    running: true,
+    needsRestart: false,
+  });
+  (ipc.restartCodexDaemon as Mock).mockResolvedValue(undefined);
   (ipc.removeCodexAccount as Mock).mockResolvedValue(undefined);
   (ipc.addCodexAccountFromActive as Mock).mockResolvedValue(CODEX_ACCOUNTS[0]);
   (ipc.listCodexProviders as Mock).mockResolvedValue([
@@ -422,6 +429,44 @@ describe("ConfigurationsScreen", () => {
     expect(
       await screen.findByText(/Pixie gateway turned off/),
     ).toBeInTheDocument();
+  });
+
+  it("offers a Codex daemon restart only when one is needed, and asks first", async () => {
+    const user = userEvent.setup();
+    const first = renderScreen();
+    await screen.findByText("Codex providers");
+    await waitFor(() => expect(ipc.codexDaemonStatus).toHaveBeenCalled());
+    expect(
+      screen.queryByRole("button", { name: "Restart Codex daemon" }),
+    ).not.toBeInTheDocument();
+    first.unmount();
+
+    (ipc.codexDaemonStatus as Mock).mockResolvedValue({
+      running: true,
+      needsRestart: true,
+    });
+    renderScreen();
+    const button = await screen.findByRole("button", {
+      name: "Restart Codex daemon",
+    });
+
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await user.click(button);
+    expect(ipc.restartCodexDaemon).not.toHaveBeenCalled();
+
+    confirm.mockReturnValue(true);
+    (ipc.codexDaemonStatus as Mock).mockResolvedValue({
+      running: true,
+      needsRestart: false,
+    });
+    await user.click(button);
+    await waitFor(() => expect(ipc.restartCodexDaemon).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Restart Codex daemon" }),
+      ).not.toBeInTheDocument(),
+    );
+    confirm.mockRestore();
   });
 
   it("captures the live Codex account from the section header", async () => {

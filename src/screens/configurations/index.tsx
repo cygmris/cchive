@@ -50,6 +50,7 @@ import { CodexAccountRow } from "./CodexAccountRow";
 import { GrokAccountRow } from "./GrokAccountRow";
 import { CodexProviderForm } from "./CodexProviderForm";
 import { CodexProviderRow } from "./CodexProviderRow";
+import { CodexDaemonBanner } from "./CodexDaemonBanner";
 import { EnvOverrideBanner } from "./EnvOverrideBanner";
 import { NewProviderMenu } from "./NewProviderMenu";
 import { ProviderRow } from "./ProviderRow";
@@ -662,6 +663,7 @@ export function ConfigurationsScreen() {
               </div>
             }
           />
+          <CodexDaemonBanner />
           <Card pad={0} style={{ overflow: "hidden" }}>
             {addingGateway && (
               <CodexProviderForm onClose={() => setAddingGateway(false)} />

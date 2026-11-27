@@ -336,6 +336,17 @@ pub struct CodexAccountMeta {
     pub last_used: Option<i64>,
 }
 
+/// State of the Codex app-server daemon (see `core::codex_daemon`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexDaemonStatus {
+    /// Something is listening on the daemon's control socket.
+    pub running: bool,
+    /// It started before cchive last changed a gateway table, so it does not
+    /// know that gateway until it is restarted.
+    pub needs_restart: bool,
+}
+
 /// The currently-active **Codex** identity, derived from `~/.codex/auth.json` (or,
 /// when a gateway provider is active, from `~/.codex/config.toml`).
 /// `kind`: "account" (ChatGPT login) | "apikey" | "provider" (gateway) | "none".
