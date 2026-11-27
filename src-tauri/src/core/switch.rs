@@ -11,7 +11,8 @@
 //! apply note (G9); never a token (G12).
 //!
 //! Provider switch (`apply_provider`/`clear_provider`): a different mode that only
-//! shallow-merges / clears the `settings.json` `env` block — credentials untouched.
+//! shallow-merges provider keys into / removes them from the `settings.json` `env`
+//! block — credentials untouched.
 #![allow(dead_code)] // commands wire these entry points up in a later task
 
 use std::collections::BTreeMap;
@@ -57,6 +58,8 @@ struct SwitchPaths {
     lock_cloud_sessions: PathBuf,
     lock_primary: PathBuf,
     lock_legacy: PathBuf,
+    /// `settings.json`, whose provider env keys a successful switch clears.
+    settings: PathBuf,
     /// How long to wait for a contended lock. Production waits the full
     /// window; tests shorten it so a deliberately-held lock does not cost the
     /// suite 15 seconds.
@@ -72,6 +75,7 @@ impl SwitchPaths {
             lock_cloud_sessions: claude_locks::cloud_sessions_refresh_lock_path(),
             lock_primary: claude_locks::oauth_refresh_lock_path(),
             lock_legacy: claude_locks::legacy_lock_path(),
+            settings: paths::settings_path(),
             lock_timeout_ms: claude_locks::ACQUIRE_TIMEOUT_MS,
         }
     }
@@ -86,6 +90,7 @@ impl SwitchPaths {
             lock_cloud_sessions: dir.join(".cloud_sessions_oauth_refresh.lock"),
             lock_primary: dir.join(".oauth_refresh.lock"),
             lock_legacy: dir.join(".claude.lock"),
+            settings: dir.join("settings.json"),
             credentials,
             dot_claude_json,
             lock_timeout_ms: 200,
@@ -131,9 +136,10 @@ pub fn apply_provider(_meta: &ProviderMeta, env: BTreeMap<String, String>) -> Re
     settings::merge_env(env)
 }
 
-/// Reset to the subscription by clearing ONLY the `settings.json` env block.
+/// Reset to the subscription by removing the provider's keys from the
+/// `settings.json` env block (the user's own env vars stay).
 pub fn clear_provider() -> Result<(), CoreError> {
-    settings::clear_env()
+    settings::clear_provider_env().map(|_| ())
 }
 
 /// Read the current active subscription identity for the HUD (non-secret).
@@ -260,11 +266,21 @@ fn switch_account_inner(
     // unlocked swap landing in that window is overwritten by the refreshed OLD
     // account's token — and the capture we just took would keep a pre-rotation
     // refresh token. `LockBusy` is a zero-change outcome: nothing below has run.
-    claude_locks::with_locks_at(
+    let mut result = claude_locks::with_locks_at(
         &[&p.lock_design, &p.lock_cloud_sessions, &p.lock_primary, &p.lock_legacy],
         p.lock_timeout_ms,
         || switch_locked(target_id, p, backend, endpoint, fail_inject),
-    )
+    )?;
+    // Picking an account means "use this account": an active API provider in
+    // `settings.json` would keep routing Claude Code past it. Cleared only after
+    // the switch committed, so a failed switch leaves settings untouched.
+    result.cleared_provider = settings::clear_provider_env_at(&p.settings).map_err(|e| {
+        CoreError::Io(format!(
+            "switched to {}, but couldn't turn off the API provider in settings.json: {e}",
+            result.identity.label
+        ))
+    })?;
+    Ok(result)
 }
 
 /// The switch transaction proper. Runs with both credential locks held.
@@ -382,6 +398,7 @@ fn switch_locked(
         // Reported, not enforced: other sessions hold the credential they
         // already read, so they keep using the previous account.
         live_sessions: live_session_count(p),
+        cleared_provider: false, // set by the caller once the switch committed
     })
 }
 
@@ -533,7 +550,7 @@ fn apply_provider_at(path: &Path, env: BTreeMap<String, String>) -> Result<(), C
 }
 
 fn clear_provider_at(path: &Path) -> Result<(), CoreError> {
-    settings::clear_env_at(path)
+    settings::clear_provider_env_at(path).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -861,7 +878,7 @@ mod tests {
 
         clear_provider_at(&settings_path).unwrap();
         let cleared = atomic_fs::read_json_value(&settings_path).unwrap();
-        assert!(cleared.get("env").is_none(), "env block removed");
+        assert!(cleared.get("env").is_none(), "provider keys removed, emptied env dropped");
         assert_eq!(cleared["model"], json!("claude-opus"));
         assert_eq!(cleared["theme"], json!("dark"));
     }
@@ -962,6 +979,48 @@ mod tests {
 
     fn far_future() -> i64 {
         now_millis() + 8 * 60 * 60 * 1000
+    }
+
+    #[test]
+    fn a_successful_switch_turns_off_an_active_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join(".credentials.json");
+        let dot = dir.path().join(".claude.json");
+        let backend = credentials::FileBackend::new(&cred);
+        let p = stage(dir.path(), &cred, &dot, &backend, "uuid-gw",
+                      blob_expiring("tok-gw", far_future()));
+        write_file(&p.settings, &json!({
+            "env": { "ANTHROPIC_BASE_URL": "https://gw.test", "CLAUDE_CODE_SHELL": "/bin/bash" }
+        }));
+
+        let ep = Scripted::ok("unused", "unused");
+        let out = switch_account_inner("uuid-gw", &p, &backend, &ep, false).unwrap();
+
+        assert!(out.cleared_provider);
+        let after = atomic_fs::read_json_value(&p.settings).unwrap();
+        assert!(after["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert_eq!(after["env"]["CLAUDE_CODE_SHELL"], json!("/bin/bash"));
+        keyring_store::vault_delete("uuid-gw").ok();
+        keyring_store::vault_delete("uuid-live-a").ok();
+    }
+
+    #[test]
+    fn a_failed_switch_leaves_the_provider_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join(".credentials.json");
+        let dot = dir.path().join(".claude.json");
+        write_file(&cred, &cred_blob("tok-A", "default_claude_max_20x"));
+        write_file(&dot, &profile("uuid-live-a", "a@example.test"));
+        let backend = credentials::FileBackend::new(&cred);
+        let p = SwitchPaths::for_test(cred.clone(), dot.clone());
+        write_file(&p.settings, &json!({ "env": { "ANTHROPIC_BASE_URL": "https://gw.test" } }));
+        let before = std::fs::read(&p.settings).unwrap();
+
+        let ep = Scripted::ok("unused", "unused");
+        let err = switch_account_inner("uuid-missing", &p, &backend, &ep, false).unwrap_err();
+
+        assert!(matches!(err, CoreError::AccountNotFound(_)), "got {err:?}");
+        assert_eq!(std::fs::read(&p.settings).unwrap(), before, "settings must be untouched");
     }
 
     #[test]

@@ -391,6 +391,17 @@ mod tests {
         assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], json!("sk-apply"));
         // Pre-existing unrelated env var preserved.
         assert_eq!(env["KEEP_ME"], json!("1"));
+        // Every routing key apply writes must be one clear removes; only the
+        // two user-settable keys are deliberately left behind.
+        for k in env.as_object().unwrap().keys() {
+            if ["KEEP_ME", "HTTPS_PROXY", "DISABLE_TELEMETRY"].contains(&k.as_str()) {
+                continue;
+            }
+            assert!(
+                settings::PROVIDER_ENV_KEYS.contains(&k.as_str()),
+                "{k} is written by apply but not removed by clear"
+            );
+        }
 
         // top-level config keys merged with proper JSON types.
         assert_eq!(after["cleanupPeriodDays"], json!(30));

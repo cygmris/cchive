@@ -12,6 +12,7 @@ function result(
   status: FreshenStatus,
   detail: string | null = null,
   liveSessions = 0,
+  clearedProvider = false,
 ): SwitchResult {
   return {
     identity: {
@@ -26,6 +27,7 @@ function result(
     applyNote: "",
     freshen: { status, detail },
     liveSessions,
+    clearedProvider,
   };
 }
 
@@ -48,6 +50,12 @@ describe("switch description", () => {
     );
     expect(text).toContain("timed out");
     expect(text).toContain("Claude Code will retry");
+  });
+
+  it("says the API provider was turned off by the switch", () => {
+    expect(
+      switchDescription("Work", result("notNeeded", null, 0, true)),
+    ).toBe("Work · API provider turned off");
   });
 
   it("warns that running sessions stay on the previous account", () => {

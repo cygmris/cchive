@@ -247,7 +247,7 @@ export function applyProvider(
   return invoke<void>("apply_provider", { meta, env });
 }
 
-/** Reset to the subscription by clearing ONLY the `env` block. */
+/** Reset to the subscription by removing only the provider's `env` keys. */
 export function clearProvider(): Promise<void> {
   ensureTauri("clear_provider");
   return invoke<void>("clear_provider");

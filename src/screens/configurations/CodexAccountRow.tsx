@@ -4,7 +4,8 @@
  *
  * Layout: radio · gradient avatar · name + email (mono) · plan badge · "Active"
  * badge (live one) · sign-out icon button. Selecting the row switches the active
- * Codex account via {@link useSwitchCodexAccount}; sign-out asks a confirm then
+ * Codex account via {@link useSwitchCodexAccount} (which also turns off an
+ * active gateway, so the toast names the gateway it turned off); sign-out asks a confirm then
  * forgets the saved copy via {@link useRemoveCodexAccount} — the live
  * `~/.codex/auth.json` is untouched. The UI changes only on mutation success.
  */
@@ -14,7 +15,11 @@ import { Radio } from "@/ui/Radio";
 import { LogOut } from "@/ui/icons";
 import { useToast } from "@/ui/Toast";
 import { AccountAvatar, initialsOf } from "@/app/AccountSwitcher";
-import { useRemoveCodexAccount, useSwitchCodexAccount } from "@/lib/queries";
+import {
+  useActiveCodexIdentity,
+  useRemoveCodexAccount,
+  useSwitchCodexAccount,
+} from "@/lib/queries";
 import type { CodexAccountMeta } from "@/lib/types";
 
 export interface CodexAccountRowProps {
@@ -36,17 +41,21 @@ export function CodexAccountRow({
   const { toast } = useToast();
   const switchAccount = useSwitchCodexAccount();
   const removeAccount = useRemoveCodexAccount();
+  const codexIdentity = useActiveCodexIdentity();
 
   const name = account.label;
   const email = account.email;
 
   function select() {
     if (active || switchAccount.isPending) return;
+    // The backend turns off an active gateway on switch; name it in the toast.
+    const gateway =
+      codexIdentity.data?.kind === "provider" ? codexIdentity.data.label : null;
     switchAccount.mutate(account.id, {
       onSuccess: () =>
         toast({
           title: "Codex account switched",
-          description: name,
+          description: gateway ? `${name} · ${gateway} gateway turned off` : name,
           variant: "success",
         }),
       onError: (error) =>

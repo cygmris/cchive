@@ -184,6 +184,9 @@ export function switchDescription(name: string, result: SwitchResult): string {
     case "notNeeded":
       break;
   }
+  if (result.clearedProvider) {
+    parts.push("API provider turned off");
+  }
   if (result.liveSessions > 0) {
     parts.push(
       `${result.liveSessions} Claude Code ${result.liveSessions === 1 ? "session is" : "sessions are"} running and stay on the previous account`,

@@ -1,8 +1,9 @@
 //! Editor for `~/.claude/settings.json` — the provider-switch surface.
 //!
 //! `merge_env` shallow-merges keys into the `env` block (add a provider override
-//! without disturbing other settings), and `clear_env`
-//! removes only `env` ("reset to subscription"). `read_summary` returns a
+//! without disturbing other settings), and `clear_provider_env` removes only
+//! the env keys a provider apply writes ("reset to subscription"), keeping the
+//! user's own env vars. `read_summary` returns a
 //! non-secret view (model id, whether an env block exists, top-level key names).
 //! Every write goes through `atomic_fs::write_json_preserving` after a backup, so
 //! unknown/future top-level keys are never dropped (G11).
@@ -22,10 +23,27 @@ pub fn merge_env(vars: BTreeMap<String, String>) -> Result<(), CoreError> {
     merge_env_at(&paths::settings_path(), vars)
 }
 
-/// Remove ONLY the `env` block from `settings.json`, preserving everything else.
-/// Backs up first. No-op when the file does not exist.
-pub fn clear_env() -> Result<(), CoreError> {
-    clear_env_at(&paths::settings_path())
+/// The `env` keys a provider apply owns (`providers::compose_env`). Clearing a
+/// provider removes exactly these. `HTTPS_PROXY` / `DISABLE_TELEMETRY` are
+/// written by apply too but are left alone: users set them on their own, and
+/// deleting a user's proxy costs more than leaving a provider's behind.
+pub const PROVIDER_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "MAX_THINKING_TOKENS",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+];
+
+/// A provider counts as active when one of these routing keys is in `env`.
+const PROVIDER_MARKER_KEYS: &[&str] = &["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"];
+
+/// Switch back to the subscription: remove the provider's env keys from
+/// `settings.json` (see `PROVIDER_ENV_KEYS`). Returns whether a provider was active.
+pub fn clear_provider_env() -> Result<bool, CoreError> {
+    clear_provider_env_at(&paths::settings_path())
 }
 
 /// Non-secret summary of `settings.json` for the settings screen.
@@ -54,18 +72,38 @@ pub(crate) fn merge_env_at(path: &Path, vars: BTreeMap<String, String>) -> Resul
     })
 }
 
-/// Path-parameterized clear (for tests, the switch flow's provider reset, and an
-/// explicit config dir).
-pub(crate) fn clear_env_at(path: &Path) -> Result<(), CoreError> {
+/// Path-parameterized provider clear (for tests and the switch flow).
+/// Zero-change (no backup, no write) when no provider is active.
+pub(crate) fn clear_provider_env_at(path: &Path) -> Result<bool, CoreError> {
     if !path.exists() {
-        return Ok(());
+        return Ok(false);
+    }
+    let value = atomic_fs::read_json_value(path)?;
+    let active = value
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|env| PROVIDER_MARKER_KEYS.iter().any(|k| env.contains_key(*k)))
+        .unwrap_or(false);
+    if !active {
+        return Ok(false);
     }
     atomic_fs::backup(path)?;
     atomic_fs::write_json_preserving(path, None, |value| {
-        if let Some(obj) = value.as_object_mut() {
+        let Some(obj) = value.as_object_mut() else { return };
+        let now_empty = match obj.get_mut("env") {
+            Some(Value::Object(env)) => {
+                for k in PROVIDER_ENV_KEYS {
+                    env.remove(*k);
+                }
+                env.is_empty()
+            }
+            _ => false,
+        };
+        if now_empty {
             obj.remove("env");
         }
-    })
+    })?;
+    Ok(true)
 }
 
 /// Path-parameterized summary (for tests + an explicit config dir).
@@ -181,26 +219,59 @@ mod tests {
     }
 
     #[test]
-    fn clear_env_removes_only_env() {
+    fn clear_provider_env_keeps_user_env_and_other_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         seed(
             &path,
             json!({
                 "model": "claude-opus",
-                "env": { "ANTHROPIC_BASE_URL": "https://x.test" },
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://x.test",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-x",
+                    "ANTHROPIC_MODEL": "glm",
+                    "CLAUDE_CODE_SHELL": "/bin/bash",
+                    "HTTPS_PROXY": "http://127.0.0.1:7890"
+                },
                 "theme": "dark"
             }),
         );
 
-        clear_env_at(&path).unwrap();
+        assert!(clear_provider_env_at(&path).unwrap(), "a provider was active");
 
         let after = atomic_fs::read_json_value(&path).unwrap();
-        let obj = after.as_object().unwrap();
-        assert!(!obj.contains_key("env"), "env must be removed");
-        // Everything else preserved.
-        assert_eq!(obj.get("model"), Some(&json!("claude-opus")));
-        assert_eq!(obj.get("theme"), Some(&json!("dark")));
+        let env = after["env"].as_object().unwrap();
+        for k in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL"] {
+            assert!(!env.contains_key(k), "{k} must be removed");
+        }
+        assert_eq!(env.get("CLAUDE_CODE_SHELL"), Some(&json!("/bin/bash")));
+        assert_eq!(env.get("HTTPS_PROXY"), Some(&json!("http://127.0.0.1:7890")));
+        assert_eq!(after["model"], json!("claude-opus"));
+        assert_eq!(after["theme"], json!("dark"));
+    }
+
+    #[test]
+    fn clear_provider_env_drops_env_once_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        seed(&path, json!({ "env": { "ANTHROPIC_BASE_URL": "https://x.test" }, "theme": "dark" }));
+
+        assert!(clear_provider_env_at(&path).unwrap());
+        let after = atomic_fs::read_json_value(&path).unwrap();
+        assert!(after.get("env").is_none(), "an emptied env block is removed");
+        assert_eq!(after["theme"], json!("dark"));
+    }
+
+    #[test]
+    fn clear_provider_env_is_zero_change_without_a_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        seed(&path, json!({ "env": { "CLAUDE_CODE_SHELL": "/bin/bash", "ANTHROPIC_MODEL": "mine" } }));
+        let before = std::fs::read(&path).unwrap();
+
+        assert!(!clear_provider_env_at(&path).unwrap(), "no provider active");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "file must be byte-identical");
+        assert!(!clear_provider_env_at(&dir.path().join("missing.json")).unwrap());
     }
 
     #[test]

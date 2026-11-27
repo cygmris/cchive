@@ -1355,7 +1355,7 @@ export function useDeleteProvider(): UseMutationResult<void, Error, string> {
   });
 }
 
-/** Reset to the subscription by clearing ONLY the `env` block. */
+/** Reset to the subscription by removing only the provider's `env` keys. */
 export function useClearProvider(): UseMutationResult<void, Error, void> {
   const qc = useQueryClient();
   return useMutation({

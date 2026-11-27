@@ -41,6 +41,9 @@ vi.mock("@/lib/ipc", () => ({
   addGrokAccountFromActive: vi.fn(),
   switchGrokAccount: vi.fn(),
   removeGrokAccount: vi.fn(),
+  // Mutation success handlers log an activity entry; without it every
+  // "switched" toast turns into a failure toast.
+  appendActivity: vi.fn().mockResolvedValue(undefined),
 }));
 
 import * as ipc from "@/lib/ipc";
@@ -201,6 +204,9 @@ beforeEach(() => {
   (ipc.switchAccount as Mock).mockResolvedValue({
     identity: NO_ACTIVE,
     applyNote: "",
+    freshen: { status: "notNeeded", detail: null },
+    liveSessions: 0,
+    clearedProvider: false,
   });
   (ipc.removeAccount as Mock).mockResolvedValue(undefined);
   (ipc.applyProvider as Mock).mockResolvedValue(undefined);
@@ -397,6 +403,25 @@ describe("ConfigurationsScreen", () => {
     await waitFor(() =>
       expect(ipc.switchCodexAccount).toHaveBeenCalledWith("codex-2"),
     );
+  });
+
+  it("says which gateway a Codex account switch turned off", async () => {
+    (ipc.getActiveCodexIdentity as Mock).mockResolvedValue({
+      kind: "provider",
+      label: "Pixie",
+      email: "pixie.seeksvc.com",
+      plan: "Gateway",
+      expiresAt: null,
+    });
+    const user = userEvent.setup();
+    renderScreen();
+
+    await waitFor(() => expect(ipc.getActiveCodexIdentity).toHaveBeenCalled());
+    await user.click(await screen.findByText("Studio Codex"));
+
+    expect(
+      await screen.findByText(/Pixie gateway turned off/),
+    ).toBeInTheDocument();
   });
 
   it("captures the live Codex account from the section header", async () => {

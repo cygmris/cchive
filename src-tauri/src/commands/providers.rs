@@ -76,9 +76,9 @@ pub fn apply_provider<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), C
     Ok(())
 }
 
-/// Reset to the subscription by clearing ONLY the `env` block.
-/// On-disk effect: backs up then removes the `env` block from `~/.claude/settings.json`,
-/// preserving every other key.
+/// Reset to the subscription by removing the provider's keys from the `env` block.
+/// On-disk effect: backs up then removes the provider env keys (`settings::PROVIDER_ENV_KEYS`)
+/// from `~/.claude/settings.json`; the user's own env vars and every other key stay.
 #[tauri::command]
 pub fn clear_provider<R: Runtime>(app: AppHandle<R>) -> Result<(), CoreError> {
     switch::clear_provider()?;

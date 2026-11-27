@@ -244,6 +244,11 @@ export interface SwitchResult {
    * they already read, so they do NOT follow this switch.
    */
   liveSessions: number;
+  /**
+   * Whether the switch also turned off an active API provider in
+   * `settings.json` (picking an account means "use this account").
+   */
+  clearedProvider: boolean;
 }
 
 /**

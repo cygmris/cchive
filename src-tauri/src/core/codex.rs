@@ -54,9 +54,30 @@ pub fn add_codex_account_from_active() -> Result<CodexAccountMeta, CoreError> {
 }
 
 /// Switch the live `~/.codex/auth.json` to saved account `id` (atomic, backup-first,
-/// rollback on failure) and return the new active identity.
+/// rollback on failure) and return the new active identity. An active gateway
+/// in `config.toml` is turned off afterwards: Codex routes to `model_provider`
+/// before it looks at `auth.json`, so the switch would otherwise do nothing.
 pub fn switch_codex_account(target_id: &str) -> Result<CodexIdentity, CoreError> {
-    switch_codex_inner(target_id, &paths::codex_auth_path(), false)
+    switch_codex_and_clear_at(target_id, &paths::codex_auth_path(), &paths::codex_config_path())
+}
+
+/// `switch_codex_account` with injectable paths. The gateway is cleared only
+/// after the switch committed, so a failed switch leaves `config.toml` untouched.
+fn switch_codex_and_clear_at(
+    target_id: &str,
+    auth_path: &Path,
+    config_path: &Path,
+) -> Result<CodexIdentity, CoreError> {
+    let identity = switch_codex_inner(target_id, auth_path, false)?;
+    if super::codex_provider::read_active_provider(config_path).is_some() {
+        super::codex_provider::clear(config_path).map_err(|e| {
+            CoreError::Io(format!(
+                "switched to {}, but couldn't turn off the gateway in config.toml: {e}",
+                identity.label
+            ))
+        })?;
+    }
+    Ok(identity)
 }
 
 /// Drop a saved Codex account from the vault. The live `auth.json` is untouched.
@@ -394,6 +415,58 @@ mod tests {
         let id = switch_codex_inner(&meta.id, &path, false).unwrap();
         assert_eq!(id.email.as_deref(), Some("capture@example.dev"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), payload);
+    }
+
+    #[test]
+    fn switch_turns_off_an_active_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = dir.path().join("auth.json");
+        let config = dir.path().join("config.toml");
+        std::fs::write(&auth, chatgpt_auth("gw@example.dev", "pro", "acc-gw")).unwrap();
+        let meta = capture_codex_at(&auth).unwrap();
+        std::fs::write(
+            &config,
+            "model_provider = \"pixie\"\nmodel = \"m\"\n\n[model_providers.pixie]\nbase_url = \"https://gw.test/v1\"\n\n[mcp_servers.x]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+
+        switch_codex_and_clear_at(&meta.id, &auth, &config).unwrap();
+
+        let after = std::fs::read_to_string(&config).unwrap();
+        assert!(super::super::codex_provider::read_active_provider(&config).is_none(), "{after}");
+        assert!(!after.contains("model_provider ="), "{after}");
+        assert!(after.contains("[mcp_servers.x]"), "unrelated tables stay: {after}");
+        assert!(after.contains("model = \"m\""), "{after}");
+    }
+
+    #[test]
+    fn failed_switch_leaves_the_gateway_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = dir.path().join("auth.json");
+        let config = dir.path().join("config.toml");
+        std::fs::write(&auth, "ORIGINAL").unwrap();
+        let text = "model_provider = \"pixie\"\n\n[model_providers.pixie]\nbase_url = \"https://gw.test/v1\"\n";
+        std::fs::write(&config, text).unwrap();
+
+        let err = switch_codex_and_clear_at("codex-nope-xyz", &auth, &config).unwrap_err();
+
+        assert!(matches!(err, CoreError::AccountNotFound(_)));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    }
+
+    #[test]
+    fn switch_without_a_gateway_leaves_config_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = dir.path().join("auth.json");
+        let config = dir.path().join("config.toml");
+        std::fs::write(&auth, chatgpt_auth("plain@example.dev", "pro", "acc-plain")).unwrap();
+        let meta = capture_codex_at(&auth).unwrap();
+        let text = "model_provider = \"ollama\"\nmodel = \"m\"\n";
+        std::fs::write(&config, text).unwrap();
+
+        switch_codex_and_clear_at(&meta.id, &auth, &config).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text, "a built-in provider is not a gateway");
     }
 
     #[test]

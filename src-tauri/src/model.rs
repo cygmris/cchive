@@ -283,6 +283,9 @@ pub struct SwitchResult {
     /// Claude Code processes still running at switch time. They keep the
     /// credential they already read, so they do NOT follow this switch.
     pub live_sessions: u32,
+    /// Whether the switch also turned off an active API provider in
+    /// `settings.json` (picking an account means "use this account").
+    pub cleared_provider: bool,
 }
 
 /// Outcome of the freshen-before-activate step (never carries a token).
