@@ -96,8 +96,12 @@ pub fn upsert(
     Ok(view_of(meta, has_token))
 }
 
-/// Remove a provider from the index AND delete its vaulted key (idempotent).
-pub fn delete(index: &Path, id: &str) -> Result<(), CoreError> {
+/// Remove a provider from the index, its `[model_providers.<id>]` table from
+/// `config.toml` (and `model_provider` when it points at it), and its vaulted
+/// key (idempotent). The table is what holds the inlined key once `clear`
+/// leaves it behind, so deleting the provider must take it out too.
+pub fn delete(index: &Path, config_path: &Path, id: &str) -> Result<(), CoreError> {
+    remove_from_config(config_path, id)?;
     let mut list = load(index)?;
     let before = list.len();
     list.retain(|c| c.id != id);
@@ -152,8 +156,10 @@ pub fn apply(index: &Path, config_path: &Path, id: &str) -> Result<(), CoreError
     write_config(config_path, &doc.to_string())
 }
 
-/// Switch back to the Codex account: remove the active `model_provider` and only
-/// its `[model_providers.<id>]` table. Unrelated tables + `auth.json` are left as-is.
+/// Switch back to the Codex account: remove only the top-level `model_provider`.
+/// The `[model_providers.<id>]` table stays, because Codex resumes a session on
+/// the provider it was created with and fails with "Model provider not found"
+/// when that table is gone. `auth.json` is left as-is.
 pub fn clear(config_path: &Path) -> Result<(), CoreError> {
     let current = read_text(config_path)?;
     if current.trim().is_empty() {
@@ -163,24 +169,34 @@ pub fn clear(config_path: &Path) -> Result<(), CoreError> {
         .parse::<DocumentMut>()
         .map_err(|e| CoreError::InvalidInput(format!("~/.codex/config.toml is not valid TOML: {e}")))?;
 
-    let Some(active) = doc
-        .get("model_provider")
-        .and_then(Item::as_str)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
+    if doc.as_table_mut().remove("model_provider").is_none() {
         return Ok(()); // no active provider — nothing to clear
-    };
+    }
+    write_config(config_path, &doc.to_string())
+}
 
-    doc.as_table_mut().remove("model_provider");
+/// Drop provider `id` from `config.toml`: its table, and `model_provider` when
+/// it is the active one. No write when neither is present.
+fn remove_from_config(config_path: &Path, id: &str) -> Result<(), CoreError> {
+    if read_text(config_path)?.trim().is_empty() {
+        return Ok(());
+    }
+    let mut doc = parse_doc(config_path)?;
+    let mut changed = false;
+    if doc.get("model_provider").and_then(Item::as_str).map(str::trim) == Some(id) {
+        doc.as_table_mut().remove("model_provider");
+        changed = true;
+    }
     if let Some(providers) = doc.get_mut("model_providers").and_then(Item::as_table_mut) {
-        providers.remove(&active);
+        changed |= providers.remove(id).is_some();
         if providers.is_empty() {
             doc.as_table_mut().remove("model_providers");
         }
     }
-
-    write_config(config_path, &doc.to_string())
+    if changed {
+        write_config(config_path, &doc.to_string())?;
+    }
+    Ok(())
 }
 
 /// The active gateway provider from `config.toml`, if any: `(id, label, base_url)`.
@@ -408,9 +424,51 @@ mod tests {
         clear(&config).unwrap();
         let text = std::fs::read_to_string(&config).unwrap();
         assert!(!text.contains("model_provider ="), "model_provider removed");
-        assert!(!text.contains(&format!("[model_providers.{}]", view.id)), "our table removed");
+        // The table stays so sessions created on this gateway still resume.
+        assert!(text.contains(&format!("[model_providers.{}]", view.id)), "our table kept");
         assert!(text.contains("[model_providers.other]"), "unrelated table kept");
         assert!(read_active_provider(&config).is_none());
+
+        // Re-applying after a clear works off the kept table.
+        apply(&index, &config, &view.id).unwrap();
+        assert_eq!(read_active_provider(&config).unwrap().0, view.id);
+    }
+
+    #[test]
+    fn delete_removes_the_table_and_active_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("idx.json");
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[model_providers.other]\nbase_url = \"https://other/v1\"\n").unwrap();
+        let view = upsert(&index, input("GW", "https://gw/v1", None), Some("k".to_string())).unwrap();
+        apply(&index, &config, &view.id).unwrap();
+
+        delete(&index, &config, &view.id).unwrap();
+
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(!text.contains("model_provider ="), "{text}");
+        assert!(!text.contains(&format!("[model_providers.{}]", view.id)), "{text}");
+        assert!(!text.contains("experimental_bearer_token"), "the inlined key is gone: {text}");
+        assert!(text.contains("[model_providers.other]"), "{text}");
+        assert!(list(&index).unwrap().is_empty());
+        assert!(!keyring_store::codex_provider_vault_has(&view.id).unwrap());
+    }
+
+    #[test]
+    fn delete_of_an_inactive_provider_keeps_the_active_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("idx.json");
+        let config = dir.path().join("config.toml");
+        let a = upsert(&index, input("A", "https://a/v1", None), Some("ka".to_string())).unwrap();
+        let b = upsert(&index, input("B", "https://b/v1", None), Some("kb".to_string())).unwrap();
+        apply(&index, &config, &a.id).unwrap();
+        apply(&index, &config, &b.id).unwrap(); // b active, a's table left behind
+
+        delete(&index, &config, &a.id).unwrap();
+
+        assert_eq!(read_active_provider(&config).unwrap().0, b.id);
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(!text.contains(&format!("[model_providers.{}]", a.id)), "{text}");
     }
 
     #[test]

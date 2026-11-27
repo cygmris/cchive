@@ -116,10 +116,11 @@ pub fn save_codex_provider<R: Runtime>(
     codex_provider::upsert(&codex_providers_index(&app)?, input, token)
 }
 
-/// Delete a Codex provider from the index and its vaulted key (idempotent).
+/// Delete a Codex provider: its index entry, its vaulted key, and its table in
+/// `~/.codex/config.toml` (plus `model_provider` if it was the active one).
 #[tauri::command]
 pub fn delete_codex_provider<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), CoreError> {
-    codex_provider::delete(&codex_providers_index(&app)?, &id)
+    codex_provider::delete(&codex_providers_index(&app)?, &paths::codex_config_path(), &id)
 }
 
 /// Apply a Codex provider: surgically write `~/.codex/config.toml` (model_provider +

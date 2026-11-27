@@ -52,7 +52,7 @@ export function CodexProviderRow({
   }
 
   function del() {
-    if (!window.confirm(`Delete the Codex gateway "${name}"? Its saved key is removed from your keyring.`))
+    if (!window.confirm(`Delete the Codex gateway "${name}"? Its saved key is removed from your keyring and its entry from ~/.codex/config.toml.`))
       return;
     remove.mutate(provider.id, {
       onSuccess: () =>
