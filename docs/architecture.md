@@ -113,7 +113,9 @@ both call it — no duplicated logic):
 1. **Snapshot** the current Claude files (rotating backup) first.
 2. Swap the `claudeAiOauth` block in `~/.claude/.credentials.json` together with
    the **account-bound keys** — the ones Claude Code deletes with it when it signs
-   out (`designOauth` from `/design-login`, `cloudSessionsOauth`, and five more;
+   out (`designOauth` from `/design-login`, which no longer opens standalone Claude
+   Design projects since that closed on 2026-12-14 but is still carried when present,
+   `cloudSessionsOauth`, and five more;
    the list is `credentials::ACCOUNT_BOUND_KEYS`). The target's own keys are
    written and the ones it lacks are removed — **preserving `mcpOAuth`** and every
    other key.
